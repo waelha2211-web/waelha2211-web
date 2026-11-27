@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>لعبة X-O | وائل</title>
+<style>
+body { font-family: Arial; background: #0f172a; color: white; text-align: center; padding: 20px; margin: 0; }
+h1 { color: #38bdf8; }
+#status { font-size: 20px; font-weight: bold; margin: 15px; min-height: 30px; }
+.board { display: grid; grid-template-columns: repeat(3, 100px); gap: 8px; justify-content: center; margin: 20px auto; }
+.cell { width: 100px; height: 100px; background: #1e293b; font-size: 45px; font-weight: bold; display: flex; align-items: center; justify-content: center; border-radius: 12px; cursor: pointer; }
+.cell:hover { background: #334155; }
+.x { color: #38bdf8; }
+.o { color: #f43f5e; }
+button { background: #38bdf8; border: none; padding: 12px 25px; border-radius: 30px; font-weight: bold; font-size: 16px; cursor: pointer; margin: 5px; }
+.back { background: white; }
+a { text-decoration: none; color: black; }
+.score { background: #1e293b; padding: 10px; border-radius: 12px; max-width: 320px; margin: 10px auto; }
+</style>
+</head>
+<body>
+<h1>لعبة X - O ❌⭕</h1>
+<p>وائل | العب انت ورفيقك</p>
+
+<div class="score">
+<span>X : <b id="scoreX">0</b></span> | 
+<span>O : <b id="scoreO">0</b></span> |
+<span>تعادل : <b id="scoreD">0</b></span>
+</div>
+
+<div id="status">دور اللاعب X</div>
+
+<div class="board" id="board"></div>
+
+<button onclick="resetGame()">لعبة جديدة 🔄</button>
+<br><br>
+<button class="back"><a href="index.html">⬅ رجوع لموقعي</a></button>
+
+<script>
+let board = ["","","","","","","","",""];
+let current = "X";
+let gameOver = false;
+let scoreX = 0, scoreO = 0, scoreD = 0;
+const boardEl = document.getElementById("board");
+const statusEl = document.getElementById("status");
+
+function draw() {
+  boardEl.innerHTML = "";
+  board.forEach((val, i) => {
+    let div = document.createElement("div");
+    div.className = "cell " + (val === "X" ? "x" : val === "O" ? "o" : "");
+    div.textContent = val;
+    div.onclick = () => play(i);
+    boardEl.appendChild(div);
+  });
+}
+
+function play(i) {
+  if (board[i] !== "" || gameOver) return;
+  board[i] = current;
+  check();
+  if (!gameOver) {
+    current = current === "X" ? "O" : "X";
+    statusEl.textContent = "دور اللاعب " + current;
+  }
+  draw();
+}
+
+function check() {
+  const wins = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+  for (let w of wins) {
+    if (board[w[0]] && board[w[0]] === board[w[1]] && board[w[0]] === board[w[2]]) {
+      statusEl.textContent = "🎉 فاز اللاعب " + board[w[0]] + " !";
+      if (board[w[0]] === "X") { scoreX++; document.getElementById("scoreX").textContent = scoreX; }
+      else { scoreO++; document.getElementById("scoreO").textContent = scoreO; }
+      gameOver = true;
+      return;
+    }
+  }
+  if (!board.includes("")) {
+    statusEl.textContent = "🤝 تعادل!";
+    scoreD++; document.getElementById("scoreD").textContent = scoreD;
+    gameOver = true;
+  }
+}
+
+function resetGame() {
+  board = ["","","","","","","","",""];
+  current = "X";
+  gameOver = false;
+  statusEl.textContent = "دور اللاعب X";
+  draw();
+}
+draw();
+</script>
+</body>
+</html>
