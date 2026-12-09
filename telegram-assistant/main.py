@@ -60,6 +60,12 @@ def init_database():
             memory_text TEXT NOT NULL DEFAULT '',
             updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS user_chat_sessions (
+            chat_id BIGINT NOT NULL,
+            telegram_user_id BIGINT NOT NULL,
+            interaction_id TEXT NOT NULL,
+            PRIMARY KEY (chat_id, telegram_user_id)
+        )""")
 
 
 def save_message(chat_id, role, content):
@@ -78,21 +84,24 @@ def save_message(chat_id, role, content):
         )
 
 
-def get_session_id(chat_id):
+def get_session_id(chat_id, user_id):
     with get_db_connection() as db:
         row = db.execute(
-            "SELECT interaction_id FROM chat_sessions WHERE chat_id = %s",
-            (chat_id,),
+            """SELECT interaction_id FROM user_chat_sessions
+            WHERE chat_id = %s AND telegram_user_id = %s""",
+            (chat_id, user_id),
         ).fetchone()
     return row[0] if row else None
 
 
-def save_session_id(chat_id, interaction_id):
+def save_session_id(chat_id, user_id, interaction_id):
     with get_db_connection() as db:
         db.execute(
-            """INSERT INTO chat_sessions (chat_id, interaction_id) VALUES (%s, %s)
-            ON CONFLICT(chat_id) DO UPDATE SET interaction_id = EXCLUDED.interaction_id""",
-            (chat_id, interaction_id),
+            """INSERT INTO user_chat_sessions
+            (chat_id, telegram_user_id, interaction_id) VALUES (%s, %s, %s)
+            ON CONFLICT(chat_id, telegram_user_id)
+            DO UPDATE SET interaction_id = EXCLUDED.interaction_id""",
+            (chat_id, user_id, interaction_id),
         )
 
 
@@ -100,6 +109,7 @@ def clear_history(chat_id):
     with get_db_connection() as db:
         db.execute("DELETE FROM messages WHERE chat_id = %s", (chat_id,))
         db.execute("DELETE FROM chat_sessions WHERE chat_id = %s", (chat_id,))
+        db.execute("DELETE FROM user_chat_sessions WHERE chat_id = %s", (chat_id,))
 
 
 def get_user_memory(user_id):
@@ -282,7 +292,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         save_message(chat_id, "user", user_text)
         client = context.application.bot_data["gemini_client"]
-        previous_id = get_session_id(chat_id)
+        previous_id = get_session_id(chat_id, user_id)
 
         request = {
             "model": GEMINI_MODEL,
@@ -298,7 +308,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             answer = "ما قدرت أطلع إجابة هالمرة. جرّب مرة تانية."
 
         if response.id:
-            save_session_id(chat_id, response.id)
+            save_session_id(chat_id, user_id, response.id)
         save_message(chat_id, "assistant", answer)
 
         for index in range(0, len(answer), 4000):
