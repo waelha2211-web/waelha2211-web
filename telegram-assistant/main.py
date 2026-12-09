@@ -1,8 +1,11 @@
 import asyncio
+import base64
 import hashlib
 import logging
+import mimetypes
 import os
 import re
+import tempfile
 from pathlib import Path
 
 import psycopg
@@ -24,6 +27,8 @@ SYSTEM_PROMPT = os.getenv(
 DATABASE_URL = os.getenv("DATABASE_URL")
 MAX_HISTORY_MESSAGES = 20
 MAX_MEMORY_CHARS = 6000
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+MAX_TEXT_FILE_BYTES = 1 * 1024 * 1024
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -66,9 +71,26 @@ def init_database():
             interaction_id TEXT NOT NULL,
             PRIMARY KEY (chat_id, telegram_user_id)
         )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS user_preferences (
+            telegram_user_id BIGINT PRIMARY KEY,
+            language_style TEXT NOT NULL DEFAULT 'auto'
+                CHECK (language_style IN ('auto', 'shami', 'msa')),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        db.execute("""CREATE TABLE IF NOT EXISTS conversation_history (
+            id BIGSERIAL PRIMARY KEY,
+            chat_id BIGINT NOT NULL,
+            telegram_user_id BIGINT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
+            content TEXT NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+        db.execute("""CREATE INDEX IF NOT EXISTS idx_conversation_history_user
+            ON conversation_history(chat_id, telegram_user_id, id DESC)""")
 
 
 def save_message(chat_id, role, content):
+    # Keep the legacy audit/history table for backwards compatibility.
     with get_db_connection() as db:
         db.execute(
             "INSERT INTO messages (chat_id, role, content) VALUES (%s, %s, %s)",
@@ -80,8 +102,39 @@ def save_message(chat_id, role, content):
                 SELECT id FROM messages WHERE chat_id = %s
                 ORDER BY id DESC LIMIT %s
             )""",
-            (chat_id, chat_id, MAX_HISTORY_MESSAGES),
+            (chat_id, chat_id, MAX_HISTORY_MESSAGES * 10),
         )
+
+
+def save_conversation_message(chat_id, user_id, role, content):
+    with get_db_connection() as db:
+        db.execute(
+            """INSERT INTO conversation_history
+            (chat_id, telegram_user_id, role, content)
+            VALUES (%s, %s, %s, %s)""",
+            (chat_id, user_id, role, content[:12000]),
+        )
+        db.execute(
+            """DELETE FROM conversation_history
+            WHERE chat_id = %s AND telegram_user_id = %s
+              AND id NOT IN (
+                SELECT id FROM conversation_history
+                WHERE chat_id = %s AND telegram_user_id = %s
+                ORDER BY id DESC LIMIT %s
+              )""",
+            (chat_id, user_id, chat_id, user_id, MAX_HISTORY_MESSAGES),
+        )
+
+
+def get_conversation_history(chat_id, user_id):
+    with get_db_connection() as db:
+        rows = db.execute(
+            """SELECT role, content FROM conversation_history
+            WHERE chat_id = %s AND telegram_user_id = %s
+            ORDER BY id DESC LIMIT %s""",
+            (chat_id, user_id, MAX_HISTORY_MESSAGES),
+        ).fetchall()
+    return list(reversed(rows))
 
 
 def get_session_id(chat_id, user_id):
@@ -105,11 +158,16 @@ def save_session_id(chat_id, user_id, interaction_id):
         )
 
 
-def clear_history(chat_id):
+def clear_history(chat_id, user_id):
     with get_db_connection() as db:
-        db.execute("DELETE FROM messages WHERE chat_id = %s", (chat_id,))
-        db.execute("DELETE FROM chat_sessions WHERE chat_id = %s", (chat_id,))
-        db.execute("DELETE FROM user_chat_sessions WHERE chat_id = %s", (chat_id,))
+        db.execute(
+            "DELETE FROM conversation_history WHERE chat_id = %s AND telegram_user_id = %s",
+            (chat_id, user_id),
+        )
+        db.execute(
+            "DELETE FROM user_chat_sessions WHERE chat_id = %s AND telegram_user_id = %s",
+            (chat_id, user_id),
+        )
 
 
 def get_user_memory(user_id):
@@ -180,6 +238,27 @@ def forget_user_memory(user_id):
         )
 
 
+def get_language_style(user_id):
+    with get_db_connection() as db:
+        row = db.execute(
+            "SELECT language_style FROM user_preferences WHERE telegram_user_id = %s",
+            (user_id,),
+        ).fetchone()
+    return row[0] if row else "auto"
+
+
+def set_language_style(user_id, style):
+    with get_db_connection() as db:
+        db.execute(
+            """INSERT INTO user_preferences (telegram_user_id, language_style)
+            VALUES (%s, %s)
+            ON CONFLICT (telegram_user_id) DO UPDATE
+            SET language_style = EXCLUDED.language_style,
+                updated_at = CURRENT_TIMESTAMP""",
+            (user_id, style),
+        )
+
+
 def extract_explicit_name(text):
     patterns = (
         r"^(?:اسمي|أنا اسمي|ناديني)\s+(.+)$",
@@ -204,20 +283,42 @@ def extract_explicit_memory(text):
     return None
 
 
+def build_system_instruction(user_id, chat_id):
+    display_name, memory_text = get_user_memory(user_id)
+    style = get_language_style(user_id)
+    instructions = [SYSTEM_PROMPT]
+    if style == "shami":
+        instructions.append("أجب باللهجة الشامية الطبيعية والواضحة، وتجنب التكلف.")
+    elif style == "msa":
+        instructions.append("أجب باللغة العربية الفصحى المعاصرة.")
+    else:
+        instructions.append("طابق لغة المستخدم ولهجته بشكل طبيعي. إذا كتب بالعربية الشامية، أجب بالشامية، وإذا طلب الفصحى فاستخدم الفصحى.")
+    if display_name:
+        instructions.append(f"اسم المستخدم الذي تتحدث معه هو: {display_name}.")
+    if memory_text:
+        instructions.append("معلومات ثابتة حفظها هذا المستخدم عن نفسه:\n" + memory_text)
+    return "\n\n".join(instructions)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.message:
         await update.message.reply_text(
             "أهلاً فيك! أنا مساعدك الذكي 🤖\n"
-            "بقدر أتذكر اسمك والمعلومات اللي بتطلب مني حفظها، بشكل مستقل عن باقي المستخدمين.\n"
-            "اكتب /memory لعرض ذاكرتك، و /forget_memory لمسحها، و /reset لمسح سياق الدردشة."
+            "بقدر أتذكر سياق حديثنا وأحفظ المعلومات اللي بتطلب مني حفظها.\n\n"
+            "الأوامر المتاحة:\n"
+            "/memory - عرض ذاكرتك الشخصية\n"
+            "/forget_memory - مسح ذاكرتك الشخصية\n"
+            "/reset - مسح سياق المحادثة الحالية\n"
+            "/language - اختيار اللهجة أو الفصحى\n"
+            "/settings - عرض إعداداتك"
         )
 
 
 async def reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_chat and update.message:
-        clear_history(update.effective_chat.id)
+    if update.effective_chat and update.effective_user and update.message:
+        clear_history(update.effective_chat.id, update.effective_user.id)
         await update.message.reply_text(
-            "تم مسح سجل وسياق هذه الدردشة. ذاكرتك الشخصية لم تتغير؛ لمسحها استخدم /forget_memory."
+            "تم مسح سياق هذه المحادثة لهذا الحساب فقط. ذاكرتك الشخصية وإعداداتك لم تتغير."
         )
 
 
@@ -245,80 +346,187 @@ async def forget_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if user and update.message:
         forget_user_memory(user.id)
         await update.message.reply_text(
-            "تم مسح ذاكرتك الشخصية المحفوظة. سجل الدردشة يُمسح بشكل منفصل عبر /reset."
+            "تم مسح ذاكرتك الشخصية المحفوظة. سياق المحادثة يُمسح بشكل منفصل عبر /reset."
         )
 
 
-async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if (
-        not update.message
-        or not update.message.text
-        or not update.effective_chat
-        or not update.effective_user
-    ):
+async def language_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
         return
+    choices = {
+        "auto": "auto", "تلقائي": "auto",
+        "shami": "shami", "شامي": "shami", "الشامية": "shami",
+        "msa": "msa", "فصحى": "msa", "الفصحى": "msa",
+    }
+    if not context.args:
+        current = get_language_style(user.id)
+        label = {"auto": "تلقائي حسب أسلوبك", "shami": "اللهجة الشامية", "msa": "العربية الفصحى"}[current]
+        await update.message.reply_text(
+            f"إعداد اللغة الحالي: {label}\n"
+            "غيّره بإرسال أحد الأوامر:\n"
+            "/language auto\n/language shami\n/language msa"
+        )
+        return
+    selected = choices.get(context.args[0].lower())
+    if not selected:
+        await update.message.reply_text("الخيار غير معروف. استخدم: auto أو shami أو msa.")
+        return
+    set_language_style(user.id, selected)
+    label = {"auto": "تلقائي حسب أسلوبك", "shami": "اللهجة الشامية", "msa": "العربية الفصحى"}[selected]
+    await update.message.reply_text(f"تم ضبط أسلوب الرد على: {label}.")
 
+
+async def settings_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    style = get_language_style(user.id)
+    label = {"auto": "تلقائي", "shami": "شامي", "msa": "فصحى"}[style]
+    await update.message.reply_text(
+        f"إعداداتك الحالية:\nلغة الرد: {label}\n"
+        "لتغييرها استخدم /language، ولمسح سياق الحديث /reset، "
+        "ولمسح الذاكرة الشخصية /forget_memory."
+    )
+
+
+async def send_long_reply(message, answer):
+    for index in range(0, len(answer), 4000):
+        await message.reply_text(answer[index:index + 4000])
+
+
+async def ask_gemini(update, context, prompt, media_items=None):
     chat_id = update.effective_chat.id
     user = update.effective_user
     user_id = user.id
-    user_text = update.message.text.strip()
-    if not user_text:
-        return
+    message = update.message
+    ensure_user_memory(user_id, user.first_name)
 
-    await context.bot.send_chat_action(chat_id=chat_id, action="typing")
+    explicit_name = extract_explicit_name(prompt)
+    if explicit_name:
+        save_user_name(user_id, explicit_name)
+    explicit_fact = extract_explicit_memory(prompt)
+    if explicit_fact:
+        add_user_memory(user_id, explicit_fact)
 
-    try:
-        ensure_user_memory(user_id, user.first_name)
-        explicit_name = extract_explicit_name(user_text)
-        if explicit_name:
-            save_user_name(user_id, explicit_name)
+    history = get_conversation_history(chat_id, user_id)
+    previous_id = get_session_id(chat_id, user_id)
+    system_instruction = build_system_instruction(user_id, chat_id)
 
-        explicit_fact = extract_explicit_memory(user_text)
-        if explicit_fact:
-            add_user_memory(user_id, explicit_fact)
-
-        display_name, memory_text = get_user_memory(user_id)
-        memory_parts = []
-        if display_name:
-            memory_parts.append(f"اسم المستخدم الذي تتحدث معه هو: {display_name}.")
-        if memory_text:
-            memory_parts.append("معلومات ثابتة حفظها هذا المستخدم عن نفسه:\n" + memory_text)
-        personal_context = (
-            "\n\nذاكرة هذا المستخدم فقط (لا تشاركها مع أي مستخدم آخر):\n"
-            + "\n".join(memory_parts)
-            if memory_parts else ""
+    # Gemini server-side interaction state is time-limited. If no active
+    # interaction ID exists, restore recent turns from our own PostgreSQL log.
+    if not previous_id and history:
+        transcript = "\n".join(
+            ("المستخدم: " if role == "user" else "المساعد: ") + text
+            for role, text in history
         )
-        system_instruction = SYSTEM_PROMPT + personal_context
+        system_instruction += (
+            "\n\nملخص سياق المحادثة السابقة (للاستمرارية فقط):\n" + transcript
+        )
 
-        save_message(chat_id, "user", user_text)
-        client = context.application.bot_data["gemini_client"]
-        previous_id = get_session_id(chat_id, user_id)
+    save_conversation_message(chat_id, user_id, "user", prompt)
+    save_message(chat_id, "user", prompt)
+    client = context.application.bot_data["gemini_client"]
+    request_input = [{"type": "text", "text": prompt}]
+    if media_items:
+        request_input.extend(media_items)
+    request = {
+        "model": GEMINI_MODEL,
+        "input": request_input if media_items else prompt,
+        "system_instruction": system_instruction,
+    }
+    if previous_id:
+        request["previous_interaction_id"] = previous_id
 
-        request = {
-            "model": GEMINI_MODEL,
-            "input": user_text,
-            "system_instruction": system_instruction,
-        }
-        if previous_id:
-            request["previous_interaction_id"] = previous_id
+    response = await asyncio.to_thread(client.interactions.create, **request)
+    answer = (response.output_text or "").strip()
+    if not answer:
+        answer = "ما قدرت أطلع إجابة هالمرة. جرّب مرة تانية."
+    if response.id:
+        save_session_id(chat_id, user_id, response.id)
+    save_conversation_message(chat_id, user_id, "assistant", answer)
+    save_message(chat_id, "assistant", answer)
+    await send_long_reply(message, answer)
 
-        response = await asyncio.to_thread(client.interactions.create, **request)
-        answer = (response.output_text or "").strip()
-        if not answer:
-            answer = "ما قدرت أطلع إجابة هالمرة. جرّب مرة تانية."
 
-        if response.id:
-            save_session_id(chat_id, user_id, response.id)
-        save_message(chat_id, "assistant", answer)
-
-        for index in range(0, len(answer), 4000):
-            await update.message.reply_text(answer[index:index + 4000])
+async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text or not update.effective_chat or not update.effective_user:
+        return
+    text = update.message.text.strip()
+    if not text:
+        return
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    try:
+        await ask_gemini(update, context, text)
     except Exception:
         logger.exception("Failed to generate or store a Gemini response")
         await update.message.reply_text(
             "صار خطأ أثناء التواصل مع Gemini أو قاعدة البيانات. "
             "تأكد من إعدادات الخدمة وحاول مرة تانية."
         )
+
+
+async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.photo or not update.effective_chat or not update.effective_user:
+        return
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    try:
+        photo = update.message.photo[-1]
+        telegram_file = await context.bot.get_file(photo.file_id)
+        image_bytes = bytes(await telegram_file.download_as_bytearray())
+        if len(image_bytes) > MAX_UPLOAD_BYTES:
+            await update.message.reply_text("حجم الصورة كبير. أرسل صورة أصغر من 15 ميغابايت.")
+            return
+        caption = update.message.caption or "حلّل الصورة واشرح لي ما يظهر فيها."
+        media = [{
+            "type": "image",
+            "data": base64.b64encode(image_bytes).decode("ascii"),
+            "mime_type": "image/jpeg",
+        }]
+        await ask_gemini(update, context, caption, media)
+    except Exception:
+        logger.exception("Failed to analyze Telegram photo")
+        await update.message.reply_text("ما قدرت أحلل الصورة حالياً. جرّب صورة ثانية أو أعد المحاولة.")
+
+
+async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.document or not update.effective_chat or not update.effective_user:
+        return
+    document = update.message.document
+    await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    try:
+        if document.file_size and document.file_size > MAX_UPLOAD_BYTES:
+            await update.message.reply_text("حجم الملف كبير. الحد الأقصى حالياً 15 ميغابايت.")
+            return
+        mime_type = document.mime_type or mimetypes.guess_type(document.file_name or "")[0] or ""
+        telegram_file = await context.bot.get_file(document.file_id)
+        file_bytes = bytes(await telegram_file.download_as_bytearray())
+        filename = document.file_name or "uploaded_file"
+        prompt = update.message.caption or f"حلّل الملف المرفق باسم {filename}، ولخّص محتواه وأجب عن الأسئلة المهمة."
+        if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
+            client = context.application.bot_data["gemini_client"]
+            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=True) as temp_file:
+                temp_file.write(file_bytes)
+                temp_file.flush()
+                uploaded = await asyncio.to_thread(client.files.upload, file=temp_file.name)
+            media = [{"type": "document", "uri": uploaded.uri, "mime_type": uploaded.mime_type or "application/pdf"}]
+            await ask_gemini(update, context, prompt, media)
+            return
+        text_extensions = (".txt", ".md", ".csv", ".json", ".log")
+        if filename.lower().endswith(text_extensions) or mime_type.startswith("text/") or mime_type == "application/json":
+            if len(file_bytes) > MAX_TEXT_FILE_BYTES:
+                await update.message.reply_text("الملف النصي أكبر من الحد المسموح (1 ميغابايت).")
+                return
+            extracted = file_bytes.decode("utf-8-sig", errors="replace")
+            await ask_gemini(update, context, f"{prompt}\n\nمحتوى الملف {filename}:\n{extracted}")
+            return
+        await update.message.reply_text(
+            "حالياً أستطيع تحليل الصور وملفات PDF والملفات النصية (TXT وMD وCSV وJSON وLOG). "
+            "حوّل المستندات الأخرى إلى PDF ثم أرسلها."
+        )
+    except Exception:
+        logger.exception("Failed to analyze Telegram document")
+        await update.message.reply_text("ما قدرت أقرأ الملف حالياً. تأكد من نوعه وحجمه ثم جرّب مرة ثانية.")
 
 
 def main():
@@ -339,7 +547,11 @@ def main():
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("memory", show_memory))
     app.add_handler(CommandHandler("forget_memory", forget_memory))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(CommandHandler("language", language_command))
+    app.add_handler(CommandHandler("settings", settings_command))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
+    app.add_handler(MessageHandler(filters.Document.ALL, handle_document_message))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
 
     asyncio.set_event_loop(asyncio.new_event_loop())
 
