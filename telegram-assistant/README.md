@@ -7,7 +7,7 @@
 - Telegram Bot Token من BotFather
 - Gemini API key من Google AI Studio
 
-## التشغيل
+## التشغيل محلياً
 1. افتح هذا المجلد.
 2. أنشئ بيئة افتراضية:
    ```bash
@@ -20,21 +20,29 @@
    ```bash
    pip install -r requirements.txt
    ```
-5. انسخ `.env.example` إلى `.env`، وأدخل القيم الحقيقية محلياً في:
-   - `TELEGRAM_BOT_TOKEN`
-   - `GEMINI_API_KEY`
+5. انسخ `.env.example` إلى `.env`، وأدخل القيم الحقيقية محلياً في `TELEGRAM_BOT_TOKEN` و`GEMINI_API_KEY`.
 6. شغّل:
    ```bash
    python main.py
    ```
+   عند التشغيل محلياً، يستخدم البوت polling. على Render، يستخدم تلقائياً webhook عبر `RENDER_EXTERNAL_URL` و`PORT`.
 7. افتح البوت على Telegram وأرسل `/start`.
 
-## الأوامر
+## أوامر البوت
 - `/start`: بدء الاستخدام.
 - `/reset`: مسح سجل هذه الدردشة وسياقها.
 
-## إعداد الاستضافة
-أضف `TELEGRAM_BOT_TOKEN` و`GEMINI_API_KEY` كمتغيرات بيئة/أسرار في منصة الاستضافة. لا ترفع ملف `.env` ولا تشارك المفاتيح.
+## إعداد Render Web Service
+- Root Directory: `telegram-assistant`
+- Build Command: `pip install -r requirements.txt`
+- Start Command: `python main.py`
+- أضف متغيرات البيئة: `TELEGRAM_BOT_TOKEN` و`GEMINI_API_KEY`، ويمكنك تحديد `GEMINI_MODEL`.
 
-## الأمان والتشغيل
-ملف `.gitignore` يستثني الأسرار وقاعدة البيانات المحلية. احمِ قاعدة البيانات لأنها تحتوي بيانات المحادثات. هذا الإصدار يستخدم polling؛ يجب أن تبقى عملية Python شغالة ليستجيب البوت. رفع الملفات إلى GitHub لا ينشر البوت ولا يشغّله تلقائياً.
+لا حاجة لإضافة `RENDER_EXTERNAL_URL` أو `PORT` يدوياً؛ يوفّرهما Render للخدمة.
+
+## الأمان والقيود
+- لا ترفع ملف `.env` ولا تشارك مفاتيح API أو رمز البوت.
+- ملف `.gitignore` يستثني الأسرار وقاعدة البيانات المحلية.
+- قاعدة SQLite تُحفظ على نظام الملفات المحلي للخدمة. في خطة Render المجانية قد لا تكون البيانات دائمة بعد إعادة التشغيل أو إعادة النشر؛ لا تعتمد عليها كنسخة احتياطية.
+- الخطة المجانية قد تدخل في حالة خمول، لذلك قد يتأخر أول رد بعد فترة من عدم النشاط.
+- رفع الملفات إلى GitHub لا يعني أن البوت نُشر أو بدأ العمل؛ يجب إكمال النشر ومراجعة السجلات واختبار البوت على Telegram.
