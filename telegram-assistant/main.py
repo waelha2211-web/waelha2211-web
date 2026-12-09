@@ -2,13 +2,14 @@ import asyncio
 import hashlib
 import logging
 import os
-import sqlite3
-from pathlib import Path
 
+import psycopg
 from dotenv import load_dotenv
 from google import genai
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+
+from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -20,7 +21,7 @@ SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
     "أنت مساعد ذكي وودود. أجب بلغة المستخدم وبأسلوب واضح ومفيد.",
 )
-DATABASE_PATH = Path(os.getenv("DATABASE_PATH", str(BASE_DIR / "chat_history.db")))
+DATABASE_URL = os.getenv("DATABASE_URL")
 MAX_HISTORY_MESSAGES = 20
 
 logging.basicConfig(
@@ -30,60 +31,68 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def get_db_connection():
+    if not DATABASE_URL:
+        raise RuntimeError("Set DATABASE_URL to your PostgreSQL connection string.")
+    return psycopg.connect(DATABASE_URL, connect_timeout=10)
+
+
 def init_database():
-    DATABASE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DATABASE_PATH) as db:
+    with get_db_connection() as db:
         db.execute("""CREATE TABLE IF NOT EXISTS messages (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            chat_id INTEGER NOT NULL,
+            id BIGSERIAL PRIMARY KEY,
+            chat_id BIGINT NOT NULL,
             role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
             content TEXT NOT NULL,
-            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
         )""")
         db.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id, id)"
         )
         db.execute("""CREATE TABLE IF NOT EXISTS chat_sessions (
-            chat_id INTEGER PRIMARY KEY,
+            chat_id BIGINT PRIMARY KEY,
             interaction_id TEXT NOT NULL
         )""")
 
 
 def save_message(chat_id, role, content):
-    with sqlite3.connect(DATABASE_PATH) as db:
+    with get_db_connection() as db:
         db.execute(
-            "INSERT INTO messages (chat_id, role, content) VALUES (?, ?, ?)",
+            "INSERT INTO messages (chat_id, role, content) VALUES (%s, %s, %s)",
             (chat_id, role, content),
         )
-        db.execute("""DELETE FROM messages
-            WHERE chat_id = ? AND id NOT IN (
-                SELECT id FROM messages WHERE chat_id = ?
-                ORDER BY id DESC LIMIT ?
-            )""", (chat_id, chat_id, MAX_HISTORY_MESSAGES))
+        db.execute(
+            """DELETE FROM messages
+            WHERE chat_id = %s AND id NOT IN (
+                SELECT id FROM messages WHERE chat_id = %s
+                ORDER BY id DESC LIMIT %s
+            )""",
+            (chat_id, chat_id, MAX_HISTORY_MESSAGES),
+        )
 
 
 def get_session_id(chat_id):
-    with sqlite3.connect(DATABASE_PATH) as db:
+    with get_db_connection() as db:
         row = db.execute(
-            "SELECT interaction_id FROM chat_sessions WHERE chat_id = ?",
+            "SELECT interaction_id FROM chat_sessions WHERE chat_id = %s",
             (chat_id,),
         ).fetchone()
     return row[0] if row else None
 
 
 def save_session_id(chat_id, interaction_id):
-    with sqlite3.connect(DATABASE_PATH) as db:
+    with get_db_connection() as db:
         db.execute(
-            """INSERT INTO chat_sessions (chat_id, interaction_id) VALUES (?, ?)
-            ON CONFLICT(chat_id) DO UPDATE SET interaction_id = excluded.interaction_id""",
+            """INSERT INTO chat_sessions (chat_id, interaction_id) VALUES (%s, %s)
+            ON CONFLICT(chat_id) DO UPDATE SET interaction_id = EXCLUDED.interaction_id""",
             (chat_id, interaction_id),
         )
 
 
 def clear_history(chat_id):
-    with sqlite3.connect(DATABASE_PATH) as db:
-        db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
-        db.execute("DELETE FROM chat_sessions WHERE chat_id = ?", (chat_id,))
+    with get_db_connection() as db:
+        db.execute("DELETE FROM messages WHERE chat_id = %s", (chat_id,))
+        db.execute("DELETE FROM chat_sessions WHERE chat_id = %s", (chat_id,))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -111,9 +120,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     await context.bot.send_chat_action(chat_id=chat_id, action="typing")
-    save_message(chat_id, "user", user_text)
 
     try:
+        save_message(chat_id, "user", user_text)
         client = context.application.bot_data["gemini_client"]
         previous_id = get_session_id(chat_id)
 
@@ -137,10 +146,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         for index in range(0, len(answer), 4000):
             await update.message.reply_text(answer[index:index + 4000])
     except Exception:
-        logger.exception("Failed to generate a Gemini response")
+        logger.exception("Failed to generate or store a Gemini response")
         await update.message.reply_text(
-            "صار خطأ أثناء التواصل مع Gemini. "
-            "تأكد من إعدادات المفاتيح وصلاحية المشروع وحاول مرة تانية."
+            "صار خطأ أثناء التواصل مع Gemini أو قاعدة البيانات. "
+            "تأكد من إعدادات الخدمة وحاول مرة تانية."
         )
 
 
@@ -149,6 +158,8 @@ def main():
         raise RuntimeError(
             "Set TELEGRAM_BOT_TOKEN and GEMINI_API_KEY in environment or .env."
         )
+    if not DATABASE_URL:
+        raise RuntimeError("Set DATABASE_URL to your PostgreSQL connection string.")
 
     render_external_url = os.getenv("RENDER_EXTERNAL_URL")
     port = int(os.getenv("PORT", "10000"))
