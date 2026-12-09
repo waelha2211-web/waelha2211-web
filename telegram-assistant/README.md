@@ -1,11 +1,11 @@
 # Telegram AI Assistant
 
-بوت تيليغرام يرد باستخدام OpenAI API، ويحفظ آخر الرسائل لكل دردشة في قاعدة SQLite محلية.
+بوت تيليغرام يرد باستخدام Google Gemini API عبر مكتبة Google Gen AI Python SDK، ويحفظ بيانات المحادثة محلياً في SQLite ويستخدم معرّف التفاعل لمتابعة سياق الدردشة.
 
 ## المتطلبات
 - Python 3.10 أو أحدث
 - Telegram Bot Token من BotFather
-- OpenAI API key
+- Gemini API key من Google AI Studio
 
 ## التشغيل
 1. افتح هذا المجلد.
@@ -14,7 +14,7 @@
    python -m venv .venv
    ```
 3. فعّلها:
-   - Windows PowerShell: `.venv\Scripts\Activate.ps1`
+   - Windows PowerShell: `.venv\\Scripts\\Activate.ps1`
    - macOS/Linux: `source .venv/bin/activate`
 4. ثبّت المكتبات:
    ```bash
@@ -22,7 +22,7 @@
    ```
 5. انسخ `.env.example` إلى `.env`، وأدخل القيم الحقيقية محلياً في:
    - `TELEGRAM_BOT_TOKEN`
-   - `OPENAI_API_KEY`
+   - `GEMINI_API_KEY`
 6. شغّل:
    ```bash
    python main.py
@@ -31,10 +31,10 @@
 
 ## الأوامر
 - `/start`: بدء الاستخدام.
-- `/reset`: مسح سجل هذه الدردشة.
+- `/reset`: مسح سجل هذه الدردشة وسياقها.
 
-## الأمان
-لا ترفع ملف `.env` ولا تشارك التوكن أو مفتاح API. ملف `.gitignore` يستثني الأسرار وقاعدة البيانات المحلية. احمِ قاعدة البيانات لأنها تحتوي سجل المحادثات.
+## إعداد الاستضافة
+أضف `TELEGRAM_BOT_TOKEN` و`GEMINI_API_KEY` كمتغيرات بيئة/أسرار في منصة الاستضافة. لا ترفع ملف `.env` ولا تشارك المفاتيح.
 
-## ملاحظة
-هذا الإصدار يستخدم polling؛ يجب أن تبقى عملية Python شغالة ليستجيب البوت. رفع الملفات إلى GitHub لا ينشر البوت ولا يشغّله تلقائياً.
+## الأمان والتشغيل
+ملف `.gitignore` يستثني الأسرار وقاعدة البيانات المحلية. احمِ قاعدة البيانات لأنها تحتوي بيانات المحادثات. هذا الإصدار يستخدم polling؛ يجب أن تبقى عملية Python شغالة ليستجيب البوت. رفع الملفات إلى GitHub لا ينشر البوت ولا يشغّله تلقائياً.
