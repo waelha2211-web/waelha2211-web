@@ -410,18 +410,17 @@ async def ask_gemini(update, context, prompt, media_items=None):
         add_user_memory(user_id, explicit_fact)
 
     history = get_conversation_history(chat_id, user_id)
-    previous_id = get_session_id(chat_id, user_id)
     system_instruction = build_system_instruction(user_id, chat_id)
 
-    # Gemini server-side interaction state is time-limited. If no active
-    # interaction ID exists, restore recent turns from our own PostgreSQL log.
-    if not previous_id and history:
+    # Use PostgreSQL as the durable source of conversation context. This avoids
+    # depending on Gemini's time-limited server-side interaction retention.
+    if history:
         transcript = "\n".join(
             ("المستخدم: " if role == "user" else "المساعد: ") + text
             for role, text in history
         )
         system_instruction += (
-            "\n\nملخص سياق المحادثة السابقة (للاستمرارية فقط):\n" + transcript
+            "\n\nسياق آخر الرسائل في هذه المحادثة مع هذا المستخدم فقط:\n" + transcript
         )
 
     save_conversation_message(chat_id, user_id, "user", prompt)
@@ -435,15 +434,10 @@ async def ask_gemini(update, context, prompt, media_items=None):
         "input": request_input if media_items else prompt,
         "system_instruction": system_instruction,
     }
-    if previous_id:
-        request["previous_interaction_id"] = previous_id
-
     response = await asyncio.to_thread(client.interactions.create, **request)
     answer = (response.output_text or "").strip()
     if not answer:
         answer = "ما قدرت أطلع إجابة هالمرة. جرّب مرة تانية."
-    if response.id:
-        save_session_id(chat_id, user_id, response.id)
     save_conversation_message(chat_id, user_id, "assistant", answer)
     save_message(chat_id, "assistant", answer)
     await send_long_reply(message, answer)
