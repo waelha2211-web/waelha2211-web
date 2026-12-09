@@ -5,7 +5,7 @@ import sqlite3
 from pathlib import Path
 
 from dotenv import load_dotenv
-from openai import OpenAI
+from google import genai
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -13,8 +13,8 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
-OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4.1-mini")
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
     "أنت مساعد ذكي وودود. أجب بلغة المستخدم وبأسلوب واضح ومفيد.",
@@ -39,7 +39,13 @@ def init_database():
             content TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )""")
-        db.execute("CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id, id)")
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_chat_id ON messages(chat_id, id)"
+        )
+        db.execute("""CREATE TABLE IF NOT EXISTS chat_sessions (
+            chat_id INTEGER PRIMARY KEY,
+            interaction_id TEXT NOT NULL
+        )""")
 
 
 def save_message(chat_id, role, content):
@@ -55,18 +61,28 @@ def save_message(chat_id, role, content):
             )""", (chat_id, chat_id, MAX_HISTORY_MESSAGES))
 
 
-def get_history(chat_id):
+def get_session_id(chat_id):
     with sqlite3.connect(DATABASE_PATH) as db:
-        rows = db.execute("""SELECT role, content FROM (
-            SELECT id, role, content FROM messages WHERE chat_id = ?
-            ORDER BY id DESC LIMIT ?
-        ) ORDER BY id ASC""", (chat_id, MAX_HISTORY_MESSAGES)).fetchall()
-    return [{"role": role, "content": content} for role, content in rows]
+        row = db.execute(
+            "SELECT interaction_id FROM chat_sessions WHERE chat_id = ?",
+            (chat_id,),
+        ).fetchone()
+    return row[0] if row else None
+
+
+def save_session_id(chat_id, interaction_id):
+    with sqlite3.connect(DATABASE_PATH) as db:
+        db.execute(
+            """INSERT INTO chat_sessions (chat_id, interaction_id) VALUES (?, ?)
+            ON CONFLICT(chat_id) DO UPDATE SET interaction_id = excluded.interaction_id""",
+            (chat_id, interaction_id),
+        )
 
 
 def clear_history(chat_id):
     with sqlite3.connect(DATABASE_PATH) as db:
         db.execute("DELETE FROM messages WHERE chat_id = ?", (chat_id,))
+        db.execute("DELETE FROM chat_sessions WHERE chat_id = ?", (chat_id,))
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -97,39 +113,50 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_message(chat_id, "user", user_text)
 
     try:
-        client = context.application.bot_data["openai_client"]
-        messages = [{"role": "system", "content": SYSTEM_PROMPT}, *get_history(chat_id)]
-        response = await asyncio.to_thread(
-            client.responses.create, model=OPENAI_MODEL, input=messages
-        )
+        client = context.application.bot_data["gemini_client"]
+        previous_id = get_session_id(chat_id)
+
+        request = {
+            "model": GEMINI_MODEL,
+            "input": user_text,
+        }
+        if previous_id:
+            request["previous_interaction_id"] = previous_id
+        else:
+            request["system_instruction"] = SYSTEM_PROMPT
+
+        response = await asyncio.to_thread(client.interactions.create, **request)
         answer = (response.output_text or "").strip()
         if not answer:
             answer = "ما قدرت أطلع إجابة هالمرة. جرّب مرة تانية."
+
+        if response.id:
+            save_session_id(chat_id, response.id)
         save_message(chat_id, "assistant", answer)
 
         for index in range(0, len(answer), 4000):
             await update.message.reply_text(answer[index:index + 4000])
     except Exception:
-        logger.exception("Failed to generate an assistant response")
+        logger.exception("Failed to generate a Gemini response")
         await update.message.reply_text(
-            "صار خطأ أثناء التواصل مع خدمة الذكاء الاصطناعي. "
-            "تأكد من إعدادات المفاتيح وحاول مرة تانية."
+            "صار خطأ أثناء التواصل مع Gemini. "
+            "تأكد من إعدادات المفاتيح وصلاحية المشروع وحاول مرة تانية."
         )
 
 
 def main():
-    if not TELEGRAM_BOT_TOKEN or not OPENAI_API_KEY:
+    if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
         raise RuntimeError(
-            "Set TELEGRAM_BOT_TOKEN and OPENAI_API_KEY in environment or .env."
+            "Set TELEGRAM_BOT_TOKEN and GEMINI_API_KEY in environment or .env."
         )
 
     init_database()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    app.bot_data["openai_client"] = OpenAI(api_key=OPENAI_API_KEY)
+    app.bot_data["gemini_client"] = genai.Client(api_key=GEMINI_API_KEY)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    logger.info("Telegram AI assistant is starting...")
+    logger.info("Telegram Gemini assistant is starting...")
     app.run_polling()
 
 
