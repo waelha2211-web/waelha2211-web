@@ -160,6 +160,10 @@ def main():
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
+    # Explicitly create the event loop for Python runtimes where get_event_loop()
+    # no longer creates one automatically in the main thread.
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
     if render_external_url:
         # Derive a non-obvious URL path and Telegram webhook secret without exposing the bot token.
         webhook_secret = hashlib.sha256(TELEGRAM_BOT_TOKEN.encode("utf-8")).hexdigest()
