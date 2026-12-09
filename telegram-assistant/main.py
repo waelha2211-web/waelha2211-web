@@ -119,11 +119,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         request = {
             "model": GEMINI_MODEL,
             "input": user_text,
+            "system_instruction": SYSTEM_PROMPT,
         }
         if previous_id:
             request["previous_interaction_id"] = previous_id
-        else:
-            request["system_instruction"] = SYSTEM_PROMPT
 
         response = await asyncio.to_thread(client.interactions.create, **request)
         answer = (response.output_text or "").strip()
