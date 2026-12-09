@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import logging
 import os
 import sqlite3
@@ -149,14 +150,33 @@ def main():
             "Set TELEGRAM_BOT_TOKEN and GEMINI_API_KEY in environment or .env."
         )
 
+    render_external_url = os.getenv("RENDER_EXTERNAL_URL")
+    if not render_external_url:
+        raise RuntimeError(
+            "RENDER_EXTERNAL_URL is missing. Deploy this app as a Render Web Service."
+        )
+
+    port = int(os.getenv("PORT", "10000"))
+    # Derive a non-obvious URL path and Telegram webhook secret without exposing the bot token.
+    webhook_secret = hashlib.sha256(TELEGRAM_BOT_TOKEN.encode("utf-8")).hexdigest()
+
     init_database()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
     app.bot_data["gemini_client"] = genai.Client(api_key=GEMINI_API_KEY)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    logger.info("Telegram Gemini assistant is starting...")
-    app.run_polling()
+
+    webhook_url = f"{render_external_url.rstrip('/')}/{webhook_secret}"
+    logger.info("Starting Telegram Gemini assistant webhook on port %s...", port)
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=port,
+        url_path=webhook_secret,
+        webhook_url=webhook_url,
+        secret_token=webhook_secret,
+        allowed_updates=Update.ALL_TYPES,
+    )
 
 
 if __name__ == "__main__":
