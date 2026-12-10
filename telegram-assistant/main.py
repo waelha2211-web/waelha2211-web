@@ -181,12 +181,29 @@ async def create_interaction_with_fallback(client, request):
                     )
                     raise
                 last_error = error
+
+                # A 429 on the primary model should not delay the fallback.
+                # The fallback has its own quota/rate limit, so try it immediately.
+                if status == 429 and model_index == 0:
+                    quota_note = (
+                        "daily quota exhausted"
+                        if is_daily_quota_exhausted(error)
+                        else "rate limit reached"
+                    )
+                    logger.warning(
+                        "Primary Gemini model %s hit HTTP 429 (%s); "
+                        "skipping its remaining retries and switching to fallback",
+                        model, quota_note,
+                    )
+                    break
+
                 if status == 429 and is_daily_quota_exhausted(error):
                     logger.warning(
                         "Gemini model %s has exhausted its daily quota; skipping remaining retries",
                         model,
                     )
                     break
+
                 if attempt < len(delays):
                     delay = delays[attempt]
                     logger.warning(
