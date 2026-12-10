@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
@@ -943,6 +943,19 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         await update.message.reply_text("ما قدرت أقرأ الملف حالياً. تأكد من نوعه وحجمه ثم جرّب مرة ثانية.")
 
 
+
+async def log_incoming_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Log Telegram updates before command and message handlers process them."""
+    update_keys = ",".join(update.to_dict().keys())
+    effective_message = update.effective_message
+    logger.info(
+        "Telegram update received by application: update_id=%s, update_types=%s, has_message=%s",
+        update.update_id,
+        update_keys or "unknown",
+        effective_message is not None,
+    )
+
+
 def main():
     if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
         raise RuntimeError(
@@ -965,7 +978,7 @@ def main():
         api_key=GEMINI_API_KEY,
         http_options=gemini_http_options,
     )
-    app.add_handler(CommandHandler("start", start))
+    # Group -1 logs every incoming Telegram update before normal handlers run.\n    app.add_handler(TypeHandler(Update, log_incoming_update), group=-1)\n    app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("memory", show_memory))
     app.add_handler(CommandHandler("forget_memory", forget_memory))
