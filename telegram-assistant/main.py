@@ -978,7 +978,8 @@ def main():
         api_key=GEMINI_API_KEY,
         http_options=gemini_http_options,
     )
-    # Group -1 logs every incoming Telegram update before normal handlers run.\n    app.add_handler(TypeHandler(Update, log_incoming_update), group=-1)\n    app.add_handler(CommandHandler("start", start))
+    # Group -1 logs every incoming Telegram update before normal handlers run.
+    app.add_handler(TypeHandler(Update, log_incoming_update), group=-1)\n    app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("memory", show_memory))
     app.add_handler(CommandHandler("forget_memory", forget_memory))
