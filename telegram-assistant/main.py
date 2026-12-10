@@ -38,21 +38,48 @@ logger = logging.getLogger(__name__)
 
 
 def get_gemini_http_status(error):
-    """Extract an HTTP status from google-genai exceptions where available."""
-    status = getattr(error, "status_code", None) or getattr(error, "code", None)
-    response = getattr(error, "response", None)
-    if status is None and response is not None:
-        status = getattr(response, "status_code", None)
-    try:
-        return int(status)
-    except (TypeError, ValueError):
-        message = str(error).lower()
-        if "503" in message or "service_unavailable" in message:
-            return 503
-        if "429" in message or "resource_exhausted" in message or "too many requests" in message:
-            return 429
-        return None
+    """Extract HTTP status from google-genai exceptions and their nested causes."""
+    pending = [error]
+    seen = set()
+    while pending:
+        current = pending.pop(0)
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
 
+        for attribute in ("status_code", "status", "code"):
+            value = getattr(current, attribute, None)
+            try:
+                numeric = int(value)
+                if numeric in (429, 503):
+                    return numeric
+            except (TypeError, ValueError):
+                normalized = str(value).lower() if value is not None else ""
+                if "429" in normalized or "resource_exhausted" in normalized:
+                    return 429
+                if "503" in normalized or "service_unavailable" in normalized:
+                    return 503
+
+        response = getattr(current, "response", None)
+        if response is not None:
+            try:
+                numeric = int(getattr(response, "status_code", None))
+                if numeric in (429, 503):
+                    return numeric
+            except (TypeError, ValueError):
+                pass
+
+        details = f"{current!s} {current!r}".lower()
+        if "429" in details or "resource_exhausted" in details or "too many requests" in details or "quota" in details:
+            return 429
+        if "503" in details or "service_unavailable" in details or "high demand" in details:
+            return 503
+
+        pending.extend((getattr(current, "__cause__", None), getattr(current, "__context__", None)))
+        if response is not None:
+            pending.append(getattr(response, "error", None))
+
+    return None
 
 def is_rate_limit_error(error):
     return get_gemini_http_status(error) == 429
