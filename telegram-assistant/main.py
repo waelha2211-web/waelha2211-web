@@ -11,6 +11,7 @@ from pathlib import Path
 import psycopg
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
@@ -90,7 +91,10 @@ def is_service_unavailable_error(error):
 
 
 def is_retryable_gemini_error(error):
-    return get_gemini_http_status(error) in (429, 503)
+    return (
+        get_gemini_http_status(error) in (429, 503)
+        or isinstance(error, (TimeoutError, asyncio.TimeoutError))
+    )
 
 
 async def create_interaction_with_fallback(client, request):
@@ -138,9 +142,10 @@ async def create_interaction_with_fallback(client, request):
                 logger.warning(
                     "Gemini model %s raised %s (HTTP status=%s, retryable=%s): %s",
                     model, type(error).__name__, status,
-                    status in (429, 503), str(error)[:300],
+                    is_retryable_gemini_error(error), str(error)[:300],
                 )
-                if status not in (429, 503):
+                retryable = is_retryable_gemini_error(error)
+                if not retryable:
                     logger.exception(
                         "Gemini model %s failed with a non-retryable error",
                         model,
@@ -920,7 +925,15 @@ def main():
 
     init_database()
     app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    app.bot_data["gemini_client"] = genai.Client(api_key=GEMINI_API_KEY)
+    # Keep SDK-level retries short so our explicit primary/fallback logic can run.
+    gemini_http_options = types.HttpOptions(
+        timeout=30000,
+        retry_options=types.HttpRetryOptions(attempts=1),
+    )
+    app.bot_data["gemini_client"] = genai.Client(
+        api_key=GEMINI_API_KEY,
+        http_options=gemini_http_options,
+    )
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("memory", show_memory))
