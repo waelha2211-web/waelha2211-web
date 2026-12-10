@@ -37,16 +37,80 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def is_rate_limit_error(error):
-    """Recognize Gemini/API HTTP 429 responses across SDK exception shapes."""
+def get_gemini_http_status(error):
+    """Extract an HTTP status from google-genai exceptions where available."""
     status = getattr(error, "status_code", None) or getattr(error, "code", None)
     response = getattr(error, "response", None)
     if status is None and response is not None:
         status = getattr(response, "status_code", None)
-    if status == 429 or str(status) == "429":
-        return True
-    message = str(error).lower()
-    return "429" in message or "resource_exhausted" in message or "too many requests" in message
+    try:
+        return int(status)
+    except (TypeError, ValueError):
+        message = str(error).lower()
+        if "503" in message or "service_unavailable" in message:
+            return 503
+        if "429" in message or "resource_exhausted" in message or "too many requests" in message:
+            return 429
+        return None
+
+
+def is_rate_limit_error(error):
+    return get_gemini_http_status(error) == 429
+
+
+def is_service_unavailable_error(error):
+    return get_gemini_http_status(error) == 503
+
+
+def is_retryable_gemini_error(error):
+    return get_gemini_http_status(error) in (429, 503)
+
+
+async def create_interaction_with_fallback(client, request):
+    """Retry transient failures, then try a separate free-tier Flash model."""
+    primary_model = request["model"]
+    fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash")
+    retry_delays = (2, 5, 10)
+
+    models = [primary_model]
+    if fallback_model and fallback_model != primary_model:
+        models.append(fallback_model)
+
+    last_error = None
+    for model_index, model in enumerate(models):
+        model_request = {**request, "model": model}
+        delays = retry_delays if model_index == 0 else (2, 5)
+        for attempt in range(len(delays) + 1):
+            try:
+                response = await asyncio.to_thread(
+                    client.interactions.create, **model_request
+                )
+                if model != primary_model:
+                    logger.info("Gemini fallback model %s succeeded", model)
+                return response
+            except Exception as error:
+                if not is_retryable_gemini_error(error):
+                    raise
+                last_error = error
+                if attempt < len(delays):
+                    delay = delays[attempt]
+                    logger.warning(
+                        "Gemini model %s returned HTTP %s; retrying in %s seconds "
+                        "(attempt %s/%s)",
+                        model, get_gemini_http_status(error), delay,
+                        attempt + 1, len(delays) + 1,
+                    )
+                    await asyncio.sleep(delay)
+                else:
+                    logger.warning(
+                        "Gemini model %s failed after %s attempts",
+                        model, attempt + 1,
+                    )
+                    break
+
+    if last_error:
+        raise last_error
+    raise RuntimeError("No Gemini model is configured.")
 
 
 def get_db_connection():
@@ -675,30 +739,24 @@ async def ask_gemini(update, context, prompt, media_items=None):
         "input": request_input if media_items else prompt,
         "system_instruction": system_instruction,
     }
-    response = None
-    retry_delays = (2, 5)
-    for attempt in range(len(retry_delays) + 1):
-        try:
-            response = await asyncio.to_thread(client.interactions.create, **request)
-            break
-        except Exception as error:
-            if not is_rate_limit_error(error):
-                raise
-            if attempt < len(retry_delays):
-                delay = retry_delays[attempt]
-                logger.warning(
-                    "Gemini returned HTTP 429; retrying request in %s seconds (attempt %s/%s)",
-                    delay, attempt + 1, len(retry_delays)
-                )
-                await asyncio.sleep(delay)
-                continue
-            logger.warning("Gemini rate limit persisted after %s attempts", attempt + 1)
+    try:
+        response = await create_interaction_with_fallback(client, request)
+    except Exception as error:
+        if is_rate_limit_error(error):
+            logger.warning("Gemini rate limit persisted on primary and fallback models")
             await message.reply_text(
-                "وصلنا مؤقتاً لحدّ الطلبات المجاني من Gemini. "
-                "ما في داعي تعيد إرسال الملف؛ انتظر شوي وجرّب مرة تانية. "
-                "إذا استمرت المشكلة، ممكن تكون الحصة اليومية المجانية انتهت لحد ما تتجدد."
+                "وصلنا مؤقتاً لحدّ الطلبات المتاح في نماذج Gemini المجانية. "
+                "جرّب بعد شوي؛ ما في داعي تعيد إرسال الملف إذا كنت أرسلته."
             )
             return
+        if is_service_unavailable_error(error):
+            logger.warning("Gemini primary and fallback models are temporarily unavailable")
+            await message.reply_text(
+                "خدمة Gemini عليها ضغط حالياً، وحتى النموذج الاحتياطي لم يستجب. "
+                "جرّب بعد دقيقة أو دقيقتين."
+            )
+            return
+        raise
 
     answer = (response.output_text or "").strip()
     if not answer:
