@@ -340,25 +340,31 @@ def clear_smart_memories(user_id):
 
 
 def extract_auto_memory(text):
-    """Only learn from clear self-descriptions, not arbitrary conversation."""
+    """Learn only stable facts the user clearly states about themselves."""
+    text = text.strip()
     patterns = (
-        ("learning", r"(?:أنا\s+)?(?:عم\s+)?(?:بتعلم|أتعلم|اتعلم)\s+([^.!؟\n]{2,120})"),
-        ("interest", r"(?:أنا\s+)?(?:بحب|أحب|احب|هوايتي)\s+([^.!؟\n]{2,120})"),
-        ("preference", r"(?:أنا\s+)?(?:بفضل|أفضل|افضل)\s+([^.!؟\n]{2,120})"),
-        ("goal", r"(?:هدفي(?:\s+هو)?|عم\s+اشتغل\s+على|أعمل\s+على)\s+([^.!؟\n]{2,120})"),
-        ("learning", r"(?:I am learning|I'm learning|I study)\s+([^.!?\n]{2,120})"),
-        ("interest", r"(?:I like|I love|my hobby is)\s+([^.!?\n]{2,120})"),
-        ("preference", r"(?:I prefer|I usually prefer)\s+([^.!?\n]{2,120})"),
-        ("goal", r"(?:my goal is|I'm working on|I am working on)\s+([^.!?\n]{2,120})"),
+        ("learning", r"(?:أنا\\s+)?(?:عم\\s+)?(?:بتعلم|أتعلم|اتعلم|بدرس|أدرس)\\s+([^.!؟\\n]{2,120})"),
+        ("interest", r"(?:أنا\\s+)?(?:بحب|أحب|احب|هوايتي|مهتم\\s+بـ?)\\s+([^.!؟\\n]{2,120})"),
+        ("preference", r"(?:أنا\\s+)?(?:بفضل|أفضل|افضل|عادةً\\s+بستخدم|عادة\\s+بستخدم)\\s+([^.!؟\\n]{2,120})"),
+        ("goal", r"(?:هدفي(?:\\s+هو)?|عم\\s+اشتغل\\s+على|أعمل\\s+على|عم\\s+حاول\\s+)?\\s*([^.!؟\\n]{2,120})"),
+        ("project", r"(?:عندي\\s+مشروع|مشروعي(?:\\s+هو)?|عم\\s+ببني|عم\\s+بطوّر|أطوّر|بشتغل\\s+على\\s+مشروع)\\s+([^.!؟\\n]{2,120})"),
+        ("work", r"(?:أنا\\s+)?(?:بشتغل|أعمل|أعمل\\s+كم|بشتغل\\s+كم)\\s+([^.!؟\\n]{2,120})"),
+        ("tools", r"(?:أنا\\s+)?(?:بستخدم|أستخدم|عم\\s+استخدم)\\s+([^.!؟\\n]{2,120})"),
+        ("learning", r"(?:I am learning|I'm learning|I study)\\s+([^.!?\\n]{2,120})"),
+        ("interest", r"(?:I like|I love|my hobby is|I'm interested in)\\s+([^.!?\\n]{2,120})"),
+        ("preference", r"(?:I prefer|I usually use)\\s+([^.!?\\n]{2,120})"),
+        ("goal", r"(?:my goal is|I'm working on|I am working on)\\s+([^.!?\\n]{2,120})"),
+        ("project", r"(?:I have a project|my project is|I'm building|I am building)\\s+([^.!?\\n]{2,120})"),
+        ("work", r"(?:I work as|I am a|I'm a)\\s+([^.!?\\n]{2,120})"),
+        ("tools", r"(?:I use|I'm using|I am using)\\s+([^.!?\\n]{2,120})"),
     )
     for category, pattern in patterns:
-        match = re.search(pattern, text.strip(), flags=re.IGNORECASE)
+        match = re.search(pattern, text, flags=re.IGNORECASE)
         if match:
             fact = match.group(1).strip(" .،!؟")
-            if 2 <= len(fact) <= 180:
+            if 2 <= len(fact) <= 120:
                 return category, fact
     return None
-
 
 def looks_sensitive_memory(text):
     terms = (
@@ -366,7 +372,9 @@ def looks_sensitive_memory(text):
         "حزب", "انتخابات", "ميول", "جنسي", "جنسية", "عرق", "إدمان",
         "سجل جنائي", "كلمة مرور", "password", "medical", "diagnos",
         "medication", "religion", "politic", "sexual", "ethnic", "race",
-        "criminal", "addiction",
+        "criminal", "addiction", "راتب", "بنك", "حساب بنكي", "بطاقة ائتمان",
+        "رقم بطاقة", "عنوان بيتي", "موقعي الدقيق", "secret", "api key",
+        "token", "credit card", "bank account", "salary", "home address",
     )
     lowered = text.casefold()
     return any(term in lowered for term in terms)
@@ -415,7 +423,7 @@ async def maybe_learn_from_message(update, context, text):
         return
     category, fact = candidate
     if looks_sensitive_memory(fact):
-        await ask_memory_consent(update, context, category, fact)
+        logger.info("Skipped sensitive automatic memory for user %s", user.id)
         return
     save_smart_memory(user.id, category, fact)
 
@@ -633,7 +641,7 @@ async def ask_gemini(update, context, prompt, media_items=None):
     explicit_fact = extract_explicit_memory(prompt)
     if explicit_fact:
         if looks_sensitive_memory(explicit_fact):
-            await ask_memory_consent(update, context, "note", explicit_fact)
+            await message.reply_text("ما بحفظ المعلومات الحساسة أو الأسرار ضمن الذاكرة الشخصية.")
         else:
             add_user_memory(user_id, explicit_fact)
     elif not media_items:
