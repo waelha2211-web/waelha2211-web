@@ -343,20 +343,20 @@ def extract_auto_memory(text):
     """Learn only stable facts the user clearly states about themselves."""
     text = text.strip()
     patterns = (
-        ("learning", r"(?:أنا\\s+)?(?:عم\\s+)?(?:بتعلم|أتعلم|اتعلم|بدرس|أدرس)\\s+([^.!؟\\n]{2,120})"),
-        ("interest", r"(?:أنا\\s+)?(?:بحب|أحب|احب|هوايتي|مهتم\\s+بـ?)\\s+([^.!؟\\n]{2,120})"),
-        ("preference", r"(?:أنا\\s+)?(?:بفضل|أفضل|افضل|عادةً\\s+بستخدم|عادة\\s+بستخدم)\\s+([^.!؟\\n]{2,120})"),
-        ("goal", r"(?:هدفي(?:\\s+هو)?|عم\\s+اشتغل\\s+على|أعمل\\s+على|عم\\s+حاول)\\s+([^.!؟\\n]{2,120})"),
-        ("project", r"(?:عندي\\s+مشروع|مشروعي(?:\\s+هو)?|عم\\s+ببني|عم\\s+بطوّر|أطوّر|بشتغل\\s+على\\s+مشروع)\\s+([^.!؟\\n]{2,120})"),
-        ("work", r"(?:أنا\\s+)?(?:بشتغل|أعمل|أعمل\\s+كم|بشتغل\\s+كم)\\s+([^.!؟\\n]{2,120})"),
-        ("tools", r"(?:أنا\\s+)?(?:بستخدم|أستخدم|عم\\s+استخدم)\\s+([^.!؟\\n]{2,120})"),
-        ("learning", r"(?:I am learning|I'm learning|I study)\\s+([^.!?\\n]{2,120})"),
-        ("interest", r"(?:I like|I love|my hobby is|I'm interested in)\\s+([^.!?\\n]{2,120})"),
-        ("preference", r"(?:I prefer|I usually use)\\s+([^.!?\\n]{2,120})"),
-        ("goal", r"(?:my goal is|I'm working on|I am working on)\\s+([^.!?\\n]{2,120})"),
-        ("project", r"(?:I have a project|my project is|I'm building|I am building)\\s+([^.!?\\n]{2,120})"),
-        ("work", r"(?:I work as|I am a|I'm a)\\s+([^.!?\\n]{2,120})"),
-        ("tools", r"(?:I use|I'm using|I am using)\\s+([^.!?\\n]{2,120})"),
+        ("learning", r"(?:أنا\s+)?(?:عم\s+)?(?:بتعلم|أتعلم|اتعلم|بدرس|أدرس)\s+([^.!؟\n]{2,120})"),
+        ("interest", r"(?:أنا\s+)?(?:بحب|أحب|احب|هوايتي|مهتم\s+بـ?)\s+([^.!؟\n]{2,120})"),
+        ("preference", r"(?:أنا\s+)?(?:بفضل|أفضل|افضل|عادةً\s+بستخدم|عادة\s+بستخدم)\s+([^.!؟\n]{2,120})"),
+        ("goal", r"(?:هدفي(?:\s+هو)?|عم\s+اشتغل\s+على|أعمل\s+على|عم\s+حاول)\s+([^.!؟\n]{2,120})"),
+        ("project", r"(?:عندي\s+مشروع|مشروعي(?:\s+هو)?|عم\s+ببني|عم\s+بطوّر|أطوّر|بشتغل\s+على\s+مشروع)\s+([^.!؟\n]{2,120})"),
+        ("work", r"(?:أنا\s+)?(?:بشتغل|أعمل|أعمل\s+كم|بشتغل\s+كم)\s+([^.!؟\n]{2,120})"),
+        ("tools", r"(?:أنا\s+)?(?:بستخدم|أستخدم|عم\s+استخدم)\s+([^.!؟\n]{2,120})"),
+        ("learning", r"(?:I am learning|I'm learning|I study)\s+([^.!?\n]{2,120})"),
+        ("interest", r"(?:I like|I love|my hobby is|I'm interested in)\s+([^.!?\n]{2,120})"),
+        ("preference", r"(?:I prefer|I usually use)\s+([^.!?\n]{2,120})"),
+        ("goal", r"(?:my goal is|I'm working on|I am working on)\s+([^.!?\n]{2,120})"),
+        ("project", r"(?:I have a project|my project is|I'm building|I am building)\s+([^.!?\n]{2,120})"),
+        ("work", r"(?:I work as|I am a|I'm a)\s+([^.!?\n]{2,120})"),
+        ("tools", r"(?:I use|I'm using|I am using)\s+([^.!?\n]{2,120})"),
     )
     for category, pattern in patterns:
         match = re.search(pattern, text, flags=re.IGNORECASE)
