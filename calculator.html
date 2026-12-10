@@ -15,8 +15,7 @@ button:hover { background: #475569; }
 .op { background: #38bdf8; color: #0f172a; }
 .eq { background: #22c55e; color: white; grid-column: span 2; }
 .clear { background: #f43f5e; }
-.back-btn { background: white; border: none; padding: 12px 25px; border-radius: 30px; font-weight: bold; margin-top: 15px; }
-.back-btn a { text-decoration: none; color: black; }
+.back-btn { display: inline-block; text-decoration: none; color: black; font-size: 14px; background: white; border: none; padding: 12px 25px; border-radius: 30px; font-weight: bold; margin-top: 15px; }
 </style>
 </head>
 <body>
@@ -54,19 +53,28 @@ button:hover { background: #475569; }
 </div>
 </div>
 
-<button class="back-btn"><a href="index.html">⬅ رجوع لموقعي</a></button>
+<a class="back-btn" href="index.html">⬅ رجوع لموقعي</a>
 
 <script>
 let display = document.getElementById("result");
-function add(v) { display.value += v; }
-function clearAll() { display.value = ""; }
+function add(v) { display.placeholder = "0"; display.value += v; }
+function clearAll() { display.value = ""; display.placeholder = "0"; }
 function del() { display.value = display.value.slice(0, -1); }
 function calc() {
+  if (!display.value) return;
   try {
-    display.value = eval(display.value);
+    // أصفار البداية (010) كانت تنحسب بالنظام الثماني
+    let expr = display.value.replace(/(^|[^\d.])0+(?=\d)/g, "$1");
+    // % تعني بالمية، مو باقي القسمة
+    expr = expr.replace(/(\d*\.?\d+)%/g, "($1/100)");
+    if (/\/\/|\/\*/.test(expr)) throw new Error();
+    const value = eval(expr);
+    if (!Number.isFinite(value)) throw new Error();
+    // يحل مشكلة 0.1+0.2 = 0.30000000000000004
+    display.value = Number(value.toPrecision(15));
   } catch {
-    display.value = "غلط!";
-    setTimeout(() => display.value = "", 1000);
+    display.value = "";
+    display.placeholder = "غلط!";
   }
 }
 </script>

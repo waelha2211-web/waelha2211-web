@@ -14,8 +14,7 @@ h1 { color: #38bdf8; }
 .x { color: #38bdf8; }
 .o { color: #f43f5e; }
 button { background: #38bdf8; border: none; padding: 12px 25px; border-radius: 30px; font-weight: bold; font-size: 16px; cursor: pointer; margin: 5px; }
-.back { background: white; }
-a { text-decoration: none; color: black; }
+.back { display: inline-block; background: white; color: black; text-decoration: none; padding: 12px 25px; border-radius: 30px; font-weight: bold; }
 .score { background: #1e293b; padding: 10px; border-radius: 12px; max-width: 320px; margin: 10px auto; }
 </style>
 </head>
@@ -35,7 +34,7 @@ a { text-decoration: none; color: black; }
 
 <button onclick="resetGame()">لعبة جديدة 🔄</button>
 <br><br>
-<button class="back"><a href="index.html">⬅ رجوع لموقعي</a></button>
+<a class="back" href="index.html">⬅ رجوع لموقعي</a>
 
 <script>
 let board = ["","","","","","","","",""];
