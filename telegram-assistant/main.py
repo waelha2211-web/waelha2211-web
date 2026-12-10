@@ -37,6 +37,18 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
+def is_rate_limit_error(error):
+    """Recognize Gemini/API HTTP 429 responses across SDK exception shapes."""
+    status = getattr(error, "status_code", None) or getattr(error, "code", None)
+    response = getattr(error, "response", None)
+    if status is None and response is not None:
+        status = getattr(response, "status_code", None)
+    if status == 429 or str(status) == "429":
+        return True
+    message = str(error).lower()
+    return "429" in message or "resource_exhausted" in message or "too many requests" in message
+
+
 def get_db_connection():
     if not DATABASE_URL:
         raise RuntimeError("Set DATABASE_URL to your PostgreSQL connection string.")
@@ -434,7 +446,31 @@ async def ask_gemini(update, context, prompt, media_items=None):
         "input": request_input if media_items else prompt,
         "system_instruction": system_instruction,
     }
-    response = await asyncio.to_thread(client.interactions.create, **request)
+    response = None
+    retry_delays = (2, 5)
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            response = await asyncio.to_thread(client.interactions.create, **request)
+            break
+        except Exception as error:
+            if not is_rate_limit_error(error):
+                raise
+            if attempt < len(retry_delays):
+                delay = retry_delays[attempt]
+                logger.warning(
+                    "Gemini returned HTTP 429; retrying request in %s seconds (attempt %s/%s)",
+                    delay, attempt + 1, len(retry_delays)
+                )
+                await asyncio.sleep(delay)
+                continue
+            logger.warning("Gemini rate limit persisted after %s attempts", attempt + 1)
+            await message.reply_text(
+                "وصلنا مؤقتاً لحدّ الطلبات المجاني من Gemini. "
+                "ما في داعي تعيد إرسال الملف؛ انتظر شوي وجرّب مرة تانية. "
+                "إذا استمرت المشكلة، ممكن تكون الحصة اليومية المجانية انتهت لحد ما تتجدد."
+            )
+            return
+
     answer = (response.output_text or "").strip()
     if not answer:
         answer = "ما قدرت أطلع إجابة هالمرة. جرّب مرة تانية."
@@ -495,6 +531,9 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         mime_type = document.mime_type or mimetypes.guess_type(document.file_name or "")[0] or ""
         telegram_file = await context.bot.get_file(document.file_id)
         file_bytes = bytes(await telegram_file.download_as_bytearray())
+        if len(file_bytes) > MAX_UPLOAD_BYTES:
+            await update.message.reply_text("حجم الملف أكبر من الحد المسموح حالياً (15 ميغابايت).")
+            return
         filename = document.file_name or "uploaded_file"
         prompt = update.message.caption or f"حلّل الملف المرفق باسم {filename}، ولخّص محتواه وأجب عن الأسئلة المهمة."
         if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
