@@ -35,6 +35,8 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
+# httpx logs request URLs at INFO level, and Telegram URLs contain the bot token.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
@@ -91,7 +93,7 @@ def is_daily_quota_exhausted(error):
         "per day on free tier",
         "daily limit",
         "daily quota",
-        "limit: ",
+        "perday",
     )
     while pending:
         current = pending.pop(0)
@@ -99,7 +101,7 @@ def is_daily_quota_exhausted(error):
             continue
         seen.add(id(current))
         details = f"{current!s} {current!r}".lower()
-        if any(marker in details for marker in markers) and (
+        if (any(marker in details for marker in markers) or re.search(r"limit: 0\b", details)) and (
             "429" in details or "quota" in details or "rate limit" in details
         ):
             return True
@@ -119,6 +121,8 @@ def is_retryable_gemini_error(error):
     return (
         get_gemini_http_status(error) in (429, 503)
         or isinstance(error, (TimeoutError, asyncio.TimeoutError))
+        # httpx / SDK timeouts do not inherit from TimeoutError.
+        or "Timeout" in type(error).__name__
     )
 
 
@@ -517,7 +521,15 @@ def extract_auto_memory(text):
         ("tools", r"(?:I use|I'm using|I am using)\s+([^.!?\n]{2,120})"),
     )
     for category, pattern in patterns:
-        match = re.search(pattern, text, flags=re.IGNORECASE)
+        # Only match at the start of a sentence or clause, never inside a question.
+        match = None
+        for sentence in re.split(r"(?<=[.!?؟\n])", text):
+            sentence = sentence.strip()
+            if sentence.endswith(("?", "؟")):
+                continue
+            match = re.search(r"(?:^|[،,]\s*)" + pattern, sentence, flags=re.IGNORECASE)
+            if match:
+                break
         if match:
             fact = match.group(1).strip(" .،!؟")
             if 2 <= len(fact) <= 120:
@@ -529,13 +541,13 @@ def looks_sensitive_memory(text):
         "مرض", "دواء", "طبيب", "تشخيص", "علاج", "ديانة", "ديني", "سياسة",
         "حزب", "انتخابات", "ميول", "جنسي", "جنسية", "عرق", "إدمان",
         "سجل جنائي", "كلمة مرور", "password", "medical", "diagnos",
-        "medication", "religion", "politic", "sexual", "ethnic", "race",
+        "medication", "religion", "politic", "sexual", "ethnic", "كلمة السر",
         "criminal", "addiction", "راتب", "بنك", "حساب بنكي", "بطاقة ائتمان",
         "رقم بطاقة", "عنوان بيتي", "موقعي الدقيق", "secret", "api key",
         "token", "credit card", "bank account", "salary", "home address",
     )
     lowered = text.casefold()
-    return any(term in lowered for term in terms)
+    return any(term in lowered for term in terms) or bool(re.search(r"\brace\b", lowered))
 
 
 async def handle_memory_consent(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -615,7 +627,10 @@ def extract_explicit_name(text):
     for pattern in patterns:
         match = re.match(pattern, text.strip(), flags=re.IGNORECASE)
         if match:
-            return match.group(1).strip(" .،!؟")
+            if text.strip().endswith(("?", "؟")):
+                return None
+            name = re.split(r"[.,،!\n]", match.group(1))[0]
+            return name.strip() or None
     return None
 
 
@@ -699,7 +714,7 @@ async def show_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
     lines.append(f"التعلم التلقائي: {learning}")
     if not name and not facts and not smart_items:
         lines.insert(0, "ما عندي معلومات شخصية محفوظة عنك بعد.")
-    await update.message.reply_text("هاي ذاكرتك الشخصية عندي:\n" + "\n".join(lines))
+    await send_long_reply(update.message, "هاي ذاكرتك الشخصية عندي:\n" + "\n".join(lines))
 
 
 async def forget_memory(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -919,10 +934,11 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         prompt = update.message.caption or f"حلّل الملف المرفق باسم {filename}، ولخّص محتواه وأجب عن الأسئلة المهمة."
         if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
             client = context.application.bot_data["gemini_client"]
-            with tempfile.NamedTemporaryFile(suffix=".pdf", delete=True) as temp_file:
-                temp_file.write(file_bytes)
-                temp_file.flush()
-                uploaded = await asyncio.to_thread(client.files.upload, file=temp_file.name)
+            # An open NamedTemporaryFile cannot be reopened on Windows.
+            with tempfile.TemporaryDirectory() as temp_dir:
+                temp_path = Path(temp_dir) / "upload.pdf"
+                temp_path.write_bytes(file_bytes)
+                uploaded = await asyncio.to_thread(client.files.upload, file=str(temp_path))
             media = [{"type": "document", "uri": uploaded.uri, "mime_type": uploaded.mime_type or "application/pdf"}]
             await ask_gemini(update, context, prompt, media)
             return
