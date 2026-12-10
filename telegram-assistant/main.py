@@ -94,7 +94,7 @@ def is_retryable_gemini_error(error):
 
 
 async def create_interaction_with_fallback(client, request):
-    """Retry transient failures, then try a separate free-tier Flash model."""
+    """Retry transient failures, then try a separate Flash fallback model."""
     primary_model = request["model"]
     fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash")
     retry_delays = (2, 5, 10)
@@ -103,20 +103,48 @@ async def create_interaction_with_fallback(client, request):
     if fallback_model and fallback_model != primary_model:
         models.append(fallback_model)
 
+    logger.info(
+        "Gemini request plan: primary=%s, fallback=%s",
+        primary_model, fallback_model if len(models) > 1 else "disabled",
+    )
     last_error = None
     for model_index, model in enumerate(models):
         model_request = {**request, "model": model}
         delays = retry_delays if model_index == 0 else (2, 5)
+        if model_index > 0:
+            logger.warning(
+                "Primary Gemini model %s exhausted retries; switching to fallback %s",
+                primary_model, model,
+            )
         for attempt in range(len(delays) + 1):
+            attempt_number = attempt + 1
+            logger.info(
+                "Calling Gemini model %s (attempt %s/%s)",
+                model, attempt_number, len(delays) + 1,
+            )
             try:
                 response = await asyncio.to_thread(
                     client.interactions.create, **model_request
+                )
+                logger.info(
+                    "Gemini model %s returned a successful response (attempt %s/%s)",
+                    model, attempt_number, len(delays) + 1,
                 )
                 if model != primary_model:
                     logger.info("Gemini fallback model %s succeeded", model)
                 return response
             except Exception as error:
-                if not is_retryable_gemini_error(error):
+                status = get_gemini_http_status(error)
+                logger.warning(
+                    "Gemini model %s raised %s (HTTP status=%s, retryable=%s): %s",
+                    model, type(error).__name__, status,
+                    status in (429, 503), str(error)[:300],
+                )
+                if status not in (429, 503):
+                    logger.exception(
+                        "Gemini model %s failed with a non-retryable error",
+                        model,
+                    )
                     raise
                 last_error = error
                 if attempt < len(delays):
@@ -124,17 +152,20 @@ async def create_interaction_with_fallback(client, request):
                     logger.warning(
                         "Gemini model %s returned HTTP %s; retrying in %s seconds "
                         "(attempt %s/%s)",
-                        model, get_gemini_http_status(error), delay,
-                        attempt + 1, len(delays) + 1,
+                        model, status, delay, attempt_number, len(delays) + 1,
                     )
                     await asyncio.sleep(delay)
                 else:
                     logger.warning(
                         "Gemini model %s failed after %s attempts",
-                        model, attempt + 1,
+                        model, attempt_number,
                     )
                     break
 
+    logger.error(
+        "All configured Gemini models failed; last HTTP status=%s",
+        get_gemini_http_status(last_error) if last_error else None,
+    )
     if last_error:
         raise last_error
     raise RuntimeError("No Gemini model is configured.")
