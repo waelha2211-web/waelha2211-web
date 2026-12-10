@@ -82,6 +82,31 @@ def get_gemini_http_status(error):
 
     return None
 
+def is_daily_quota_exhausted(error):
+    """Detect a hard daily quota limit, which will not recover by retrying."""
+    pending = [error]
+    seen = set()
+    markers = (
+        "requests per day",
+        "per day on free tier",
+        "daily limit",
+        "daily quota",
+        "limit: ",
+    )
+    while pending:
+        current = pending.pop(0)
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        details = f"{current!s} {current!r}".lower()
+        if any(marker in details for marker in markers) and (
+            "429" in details or "quota" in details or "rate limit" in details
+        ):
+            return True
+        pending.extend((getattr(current, "__cause__", None), getattr(current, "__context__", None)))
+    return False
+
+
 def is_rate_limit_error(error):
     return get_gemini_http_status(error) == 429
 
@@ -152,6 +177,12 @@ async def create_interaction_with_fallback(client, request):
                     )
                     raise
                 last_error = error
+                if status == 429 and is_daily_quota_exhausted(error):
+                    logger.warning(
+                        "Gemini model %s has exhausted its daily quota; skipping remaining retries",
+                        model,
+                    )
+                    break
                 if attempt < len(delays):
                     delay = delays[attempt]
                     logger.warning(
