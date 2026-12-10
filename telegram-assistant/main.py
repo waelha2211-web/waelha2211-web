@@ -389,6 +389,23 @@ async def handle_memory_consent(update: Update, context: ContextTypes.DEFAULT_TY
     context.user_data.pop("pending_memory", None)
 
 
+async def ask_memory_consent(update, context, category, fact):
+    user = update.effective_user
+    if not user or not update.message:
+        return
+    context.user_data["pending_memory"] = {
+        "user_id": user.id, "category": category, "fact": fact
+    }
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("موافق، احفظها", callback_data="memory_consent_yes"),
+        InlineKeyboardButton("لا تحفظها", callback_data="memory_consent_no"),
+    ]])
+    await update.message.reply_text(
+        "قد تكون هالمعلومة شخصية أو حساسة. هل توافق على حفظها بذاكرتك الخاصة؟",
+        reply_markup=keyboard,
+    )
+
+
 async def maybe_learn_from_message(update, context, text):
     user = update.effective_user
     if not user or not is_memory_learning_enabled(user.id):
@@ -398,17 +415,7 @@ async def maybe_learn_from_message(update, context, text):
         return
     category, fact = candidate
     if looks_sensitive_memory(fact):
-        context.user_data["pending_memory"] = {
-            "user_id": user.id, "category": category, "fact": fact
-        }
-        keyboard = InlineKeyboardMarkup([[
-            InlineKeyboardButton("موافق، احفظها", callback_data="memory_consent_yes"),
-            InlineKeyboardButton("لا تحفظها", callback_data="memory_consent_no"),
-        ]])
-        await update.message.reply_text(
-            "قد تكون هالمعلومة شخصية أو حساسة. هل توافق على حفظها بذاكرتك الخاصة؟",
-            reply_markup=keyboard,
-        )
+        await ask_memory_consent(update, context, category, fact)
         return
     save_smart_memory(user.id, category, fact)
 
@@ -625,7 +632,10 @@ async def ask_gemini(update, context, prompt, media_items=None):
         save_user_name(user_id, explicit_name)
     explicit_fact = extract_explicit_memory(prompt)
     if explicit_fact:
-        add_user_memory(user_id, explicit_fact)
+        if looks_sensitive_memory(explicit_fact):
+            await ask_memory_consent(update, context, "note", explicit_fact)
+        else:
+            add_user_memory(user_id, explicit_fact)
     elif not media_items:
         try:
             await maybe_learn_from_message(update, context, prompt)
