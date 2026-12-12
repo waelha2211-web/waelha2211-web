@@ -45,7 +45,6 @@ STREAMING_PLACEHOLDER_TEXT = "⏳ عم بجهّز الجواب…"
 EMPTY_ANSWER_TEXT = "ما قدرت أطلع إجابة هالمرة. جرّب مرة تانية."
 # Only messages at least this long are worth a second model call for memory.
 MEMORY_EXTRACTION_MIN_CHARS = 24
-MEMORY_EXTRACTION_TIMEOUT_SECONDS = 8
 MAX_FACTS_PER_MESSAGE = 5
 MEMORY_CATEGORIES = (
     "learning", "interest", "preference", "goal", "project", "work", "tools", "general",
@@ -105,7 +104,12 @@ STORED_MEMORY_MAX_CHARS = 6000
 PROVIDER_COOLDOWN_SECONDS = positive_seconds("PROVIDER_COOLDOWN_SECONDS", 60)
 FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds("FIRST_TEXT_TIMEOUT_SECONDS", 15)
 REPLY_TIMEOUT_SECONDS = 60
-MEMORY_TOTAL_TIMEOUT_SECONDS = 20
+# Memory extraction is a background call with its own budget and its own provider
+# preference, so a slow memory answer can never slow down or cool down a reply.
+MEMORY_EXTRACTION_TIMEOUT_SECONDS = positive_seconds("MEMORY_EXTRACTION_TIMEOUT_SECONDS", 20)
+# One attempt only, so the whole call is never capped below its single attempt.
+MEMORY_TOTAL_TIMEOUT_SECONDS = max(20.0, MEMORY_EXTRACTION_TIMEOUT_SECONDS)
+MEMORY_PROVIDER_ORDER = os.getenv("MEMORY_PROVIDER_ORDER", "").strip()
 PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
 DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq"
 RATE_LIMIT_ANSWER_TEXT = (
@@ -601,16 +605,53 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
                 answer = "".join(fragments)
         except Exception as error:
             status = provider_error_status(error)
-            provider.record_failure(status)
-            logger.warning("Provider %s status=%s latency_ms=%d", provider.name, status, (time.monotonic() - started) * 1000)
+            latency_ms = (time.monotonic() - started) * 1000
+            if memory:
+                # Memory extraction runs in the background: log it once and leave
+                # the shared reply breaker untouched, so a memory timeout can
+                # never cool down the provider that answers the user.
+                logger.warning("Memory extraction provider=%s status=%s latency_ms=%d", provider.name, status, latency_ms)
+            else:
+                provider.record_failure(status)
+                logger.warning("Provider %s status=%s latency_ms=%d", provider.name, status, latency_ms)
             if fragments or status == "refusal":
                 return "".join(fragments)
             statuses.append(status)
         else:
-            provider.record_success(started)
-            logger.info("Provider %s status=ok latency_ms=%d", provider.name, (time.monotonic() - started) * 1000)
+            latency_ms = (time.monotonic() - started) * 1000
+            if memory:
+                logger.info("Memory extraction provider=%s status=ok latency_ms=%d", provider.name, latency_ms)
+            else:
+                provider.record_success(started)
+                logger.info("Provider %s status=ok latency_ms=%d", provider.name, latency_ms)
             return answer
     raise NoProvidersAvailable(combined_provider_status(statuses))
+
+
+def memory_provider_candidates(providers):
+    """Memory follows the reply order unless MEMORY_PROVIDER_ORDER narrows it."""
+    if not MEMORY_PROVIDER_ORDER:
+        return list(providers)
+    by_name = {provider.name: provider for provider in providers}
+    names = [name.strip().lower() for name in MEMORY_PROVIDER_ORDER.split(",")]
+    return [by_name[name] for name in names if name in by_name]
+
+
+def first_memory_provider(providers):
+    """The one provider memory may use for this message, or None to skip learning.
+
+    Trying a single provider means a slow one cannot burn a second budget. The
+    cooldown is only read here, never changed: memory never opens, extends or
+    resets the shared reply breaker.
+    """
+    started = time.monotonic()
+    for provider in memory_provider_candidates(providers):
+        if provider.name == "gemini" and not MEMORY_MODEL.strip():
+            continue
+        if provider.cool_until > started:
+            continue
+        return provider
+    return None
 
 
 async def close_providers(application):
@@ -1158,9 +1199,12 @@ def parse_memory_json(raw_text):
 
 async def extract_memories_with_model(providers, user_id, text):
     """Background extraction failure never interrupts a reply."""
+    provider = first_memory_provider(providers)
+    if provider is None:
+        return []
     try:
         raw_text = await walk_providers(
-            providers, ([], text[:4000], None), MEMORY_EXTRACTION_INSTRUCTION, memory=True,
+            [provider], ([], text[:4000], None), MEMORY_EXTRACTION_INSTRUCTION, memory=True,
         )
     except NoProvidersAvailable:
         return []
