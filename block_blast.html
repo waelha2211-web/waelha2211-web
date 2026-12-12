@@ -1,0 +1,479 @@
+html
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Block Blast</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: linear-gradient(135deg, #0f172a, #1e1b4b);
+      color: #f8fafc;
+      font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      overflow: hidden;
+      touch-action: none;
+    }
+
+    .game-container {
+      width: 100%;
+      max-width: 420px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 16px;
+    }
+
+    .header {
+      width: 100%;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 12px 18px;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 255, 255, 0.1);
+    }
+
+    .score-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    .score-label {
+      font-size: 12px;
+      color: #94a3b8;
+    }
+
+    .score-value {
+      font-size: 24px;
+      font-weight: 800;
+      color: #38bdf8;
+    }
+
+    .best-value {
+      color: #fbbf24;
+    }
+
+    .title {
+      font-size: 20px;
+      font-weight: 800;
+      letter-spacing: 0.5px;
+      background: linear-gradient(to right, #38bdf8, #a855f7);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    / الشبكة 8x8 /
+    .grid {
+      direction: ltr;
+      display: grid;
+      grid-template-columns: repeat(8, 1fr);
+      gap: 4px;
+      background: #1e293b;
+      padding: 8px;
+      border-radius: 16px;
+      border: 2px solid #334155;
+      width: 100%;
+      aspect-ratio: 1 / 1;
+      box-shadow: 0 12px 30px rgba(0, 0, 0, 0.45);
+    }
+
+    .cell {
+      background: #0f172a;
+      border-radius: 6px;
+      transition: transform 0.12s ease, background-color 0.12s ease;
+      position: relative;
+    }
+
+    .cell.filled {
+      box-shadow: inset 0 3px 0 rgba(255, 255, 255, 0.28),
+                  inset 0 -3px 0 rgba(0, 0, 0, 0.28);
+    }
+
+    .cell.preview {
+      opacity: 0.55;
+      transform: scale(0.95);
+    }
+
+    .cell.clearing {
+      animation: popClear 0.28s ease forwards;
+    }
+
+    @keyframes popClear {
+      0% { transform: scale(1); opacity: 1; }
+      50% { transform: scale(1.15); filter: brightness(1.6); }
+      100% { transform: scale(0.2); opacity: 0; }
+    }
+
+    / منطقة القطع الثلاث /
+    .tray {
+      direction: ltr;
+      width: 100%;
+      height: 115px;
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      background: rgba(255, 255, 255, 0.04);
+      padding: 10px;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .slot {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 12px;
+      cursor: grab;
+      transition: transform 0.15s ease, background-color 0.15s ease;
+    }
+
+    .slot.selected {
+      background: rgba(56, 189, 248, 0.18);
+      outline: 2px solid #38bdf8;
+    }
+
+    .slot.dragging-source {
+      opacity: 0.2;
+}
+
+    .piece-mini {
+      display: grid;
+      gap: 2px;
+      pointer-events: none;
+    }
+
+    .mini-block {
+      width: 16px;
+      height: 16px;
+      border-radius: 4px;
+      box-shadow: inset 0 2px 0 rgba(255, 255, 255, 0.3),
+                  inset 0 -2px 0 rgba(0, 0, 0, 0.25);
+    }
+
+    / القطعة الطائرة وقت السحب /
+    #drag-ghost {
+      direction: ltr;
+      position: fixed;
+      pointer-events: none;
+      z-index: 1000;
+      display: none;
+      gap: 4px;
+      transform: translate(-50%, -50%);
+    }
+
+    .ghost-block {
+      border-radius: 6px;
+      box-shadow: inset 0 3px 0 rgba(255, 255, 255, 0.35),
+                  inset 0 -3px 0 rgba(0, 0, 0, 0.25),
+                  0 8px 16px rgba(0, 0, 0, 0.4);
+    }
+
+    / شاشة نهاية اللعبة /
+    .overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.85);
+      backdrop-filter: blur(6px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 2000;
+    }
+
+    .overlay.show {
+      display: flex;
+    }
+
+    .modal {
+      background: #1e293b;
+      border: 1px solid #334155;
+      padding: 28px 32px;
+      border-radius: 20px;
+      text-align: center;
+      width: 90%;
+      max-width: 320px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.6);
+    }
+
+    .modal h2 {
+      margin: 0 0 8px;
+      font-size: 26px;
+      color: #f87171;
+    }
+
+    .modal p {
+      margin: 0 0 20px;
+      color: #cbd5e1;
+      font-size: 16px;
+    }
+
+    .btn {
+      background: linear-gradient(135deg, #38bdf8, #6366f1);
+      color: white;
+      border: none;
+      padding: 12px 28px;
+      border-radius: 12px;
+      font-size: 16px;
+      font-weight: 700;
+      cursor: pointer;
+      width: 100%;
+    }
+
+    .btn:active {
+      transform: scale(0.97);
+    }
+  </style>
+</head>
+<body>
+
+  <div class="game-container">
+    <div class="header">
+      <div class="score-box">
+        <span class="score-label">النقاط</span>
+        <span id="score" class="score-value">0</span>
+      </div>
+
+      <div class="title">BLOCK BLAST</div>
+
+      <div class="score-box">
+        <span class="score-label">أعلى نتيجة</span>
+        <span id="best-score" class="score-value best-value">0</span>
+      </div>
+    </div>
+
+    <div id="grid" class="grid"></div>
+
+    <div id="tray" class="tray"></div>
+  </div>
+
+  <div id="drag-ghost"></div>
+
+  <div id="game-over" class="overlay">
+    <div class="modal">
+      <h2>انتهت اللعبة!</h2>
+      <p>نتيجتك النهائية: <strong id="final-score">0</strong></p>
+      <button class="btn" onclick="restartGame()">العب من جديد</button>
+    </div>
+  </div>
+
+  <script>
+    const GRID_SIZE = 8;
+    const COLORS = [
+      "#ef4444", "#f97316", "#eab308", "#22c55e",
+      "#06b6d4", "#3b82f6", "#a855f7", "#ec4899"
+    ];
+
+    const SHAPES = [
+      [[1]],
+      [[1, 1]],
+      [[1], [1]],
+      [[1, 1, 1]],
+      [[1], [1], [1]],
+      [[1, 1, 1, 1]],
+      [[1], [1], [1], [1]],
+      [[1, 1], [1, 1]],
+      [[1, 1, 1], [1, 1, 1], [1, 1, 1]],
+      [[1, 0], [1, 1]],
+      [[0, 1], [1, 1]],
+      [[1, 1], [1, 0]],
+      [[1, 1], [0, 1]],
+      [[1, 1, 1], [0, 1, 0]],
+      [[0, 1, 0], [1, 1, 1]],
+      [[1, 1, 1], [1, 0, 0]],
+      [[1, 1, 1], [0, 0, 1]],
+      [[1, 1, 0], [0, 1, 1]],
+      [[0, 1, 1], [1, 1, 0]]
+    ];
+
+    let grid = [];
+    let currentPieces = [];
+    let score = 0;
+    let bestScore = Number(localStorage.getItem("block_blast_best") || 0);
+    let selectedIndex = null;
+
+    // متغيرات السحب والإفلات
+    let dragState = {
+      active: false,
+      index: null,
+      startX: 0,
+      startY: 0,
+      isDragging: false,
+      previewPos: null
+    };
+
+    const gridEl = document.getElementById("grid");
+    const trayEl = document.getElementById("tray");
+    const ghostEl = document.getElementById("drag-ghost");
+    const scoreEl = document.getElementById("score");
+    const bestScoreEl = document.getElementById("best-score");
+    const gameOverEl = document.getElementById("game-over");
+    const
+finalScoreEl = document.getElementById("final-score");
+
+    function init() {
+      bestScoreEl.textContent = bestScore;
+      createGridDOM();
+      restartGame();
+    }
+
+    function createGridDOM() {
+      gridEl.innerHTML = "";
+      for (let r = 0; r < GRIDSIZE; r++) {
+        for (let c = 0; c < GRIDSIZE; c++) {
+          const cell = document.createElement("div");
+          cell.className = "cell";
+          cell.dataset.r = r;
+          cell.dataset.c = c;
+          cell.addEventListener("click", () => handleGridClick(r, c));
+          gridEl.appendChild(cell);
+        }
+      }
+    }
+
+    function restartGame() {
+      grid = Array.from({ length: GRIDSIZE }, () => Array(GRIDSIZE).fill(null));
+      score = 0;
+      selectedIndex = null;
+      updateScore(0);
+      gameOverEl.classList.remove("show");
+      generateRound();
+      renderGrid();
+    }
+
+    function generateRound() {
+      currentPieces = ;
+      for (let i = 0; i < 3; i++) {
+        const shape = SHAPESMath.floor(Math.random() * SHAPES.length);
+        const color = COLORSMath.floor(Math.random() * COLORS.length);
+        currentPieces.push({ shape, color, used: false });
+      }
+      renderTray();
+    }
+
+    function renderGrid(previewCoords = null, previewColor = null) {
+      const cells = gridEl.children;
+      const previewSet = new Set(
+        previewCoords ? previewCoords.map((r, c) => ${r},${c}) : 
+      );
+
+      for (let r = 0; r < GRIDSIZE; r++) {
+        for (let c = 0; c < GRIDSIZE; c++) {
+          const cell = cellsr * GRID_SIZE + c;
+          const color = gridrc;
+          cell.classList.remove("filled", "preview", "clearing");
+
+          if (color) {
+            cell.style.backgroundColor = color;
+            cell.classList.add("filled");
+          } else if (previewSet.has(${r},${c})) {
+            cell.style.backgroundColor = previewColor;
+            cell.classList.add("filled", "preview");
+          } else {
+            cell.style.backgroundColor = "";
+          }
+        }
+      }
+    }
+
+    function renderTray() {
+      trayEl.innerHTML = "";
+      currentPieces.forEach((piece, index) => {
+        const slot = document.createElement("div");
+        slot.className = "slot";
+        if (selectedIndex === index) slot.classList.add("selected");
+
+        if (!piece.used) {
+          const mini = document.createElement("div");
+          mini.className = "piece-mini";
+          mini.style.gridTemplateColumns = repeat(${piece.shape[0].length}, 16px);
+
+          piece.shape.forEach(row => {
+            row.forEach(val => {
+              const block = document.createElement("div");
+              if (val) {
+                block.className = "mini-block";
+                block.style.backgroundColor = piece.color;
+              }
+              mini.appendChild(block);
+            });
+          });
+
+          slot.appendChild(mini);
+          slot.addEventListener("pointerdown", (e) => onPiecePointerDown(e, index, slot));
+        }
+
+        trayEl.appendChild(slot);
+      });
+    }
+
+    // --- السحب والإفلات + النقر ---
+    function onPiecePointerDown(e, index, slot) {
+      if (currentPiecesindex.used) return;
+      e.preventDefault();
+
+      dragState = {
+        active: true,
+        index,
+        startX: e.clientX,
+        startY: e.clientY,
+        isDragging: false,
+        previewPos: null,
+        slot,
+        isTouch: e.pointerType === "touch"
+      };
+    }
+
+    window.addEventListener("pointermove", (e) => {
+      if (!dragState.active) return;
+
+      const dx = e.clientX - dragState.startX;
+      const dy = e.clientY - dragState.startY;
+
+      if (!dragState.isDragging && Math.hypot(dx, dy) > 6) {
+        dragState.isDragging = true;
+        selectedIndex = null;
+        dragState.slot.classList.add("dragging-source");
+        showGhost(currentPiecesdragState.index);
+      }
+
+      if (dragState.isDragging) {
+        const offsetY = dragState.isTouch ? -65 : 0;
+        const gx = e.clientX;
+const gy = e.clientY + offsetY;
+
+        ghostEl.style.left = ${gx}px;
+        ghostEl.style.top = ${gy}px;
+
+        updateDragPreview(gx, gy);
+      }
+    });
+
+    window.addEventListener("pointerup", () => {
+      if (!dragState.active) return;
+
+      if (dragState.isDragging) {
+        ghostEl.style.display = "none";
+        dragState.slot.classList.remove("dragging-source");
+
+        if (dragState.previewPos) {
+          const { r, c } = dragState.previewPos;
+          placePiece(dragState.index, r, c);
+        } else {
+          renderGrid();
+        }
+      }
