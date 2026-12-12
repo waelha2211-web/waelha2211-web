@@ -39,6 +39,10 @@ DATABASE_URL = os.getenv("DATABASE_URL")
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MAX_TEXT_FILE_BYTES = 1 * 1024 * 1024
 TELEGRAM_MESSAGE_LIMIT = 4000
+# Replies go out with Telegram's legacy "Markdown" parse mode, not MarkdownV2: it
+# renders *bold*, _italic_ and `code` and tolerates far more of what a model writes.
+# It is applied only to a complete answer, never to a streaming edit.
+TELEGRAM_MARKDOWN_PARSE_MODE = "Markdown"
 # Telegram starts throttling edits of the same message well above one per second.
 TELEGRAM_EDIT_INTERVAL_SECONDS = 1.0
 STREAMING_PLACEHOLDER_TEXT = "⏳ عم بجهّز الجواب…"
@@ -710,12 +714,73 @@ def split_message_text(text, limit=TELEGRAM_MESSAGE_LIMIT):
     return chunks
 
 
-async def safe_edit_message(telegram_message, text):
-    """Tolerate no-op edits and keep Telegram flood waits bounded."""
+MARKER_CHARS = "*`"
+
+
+def underscore_is_formatting(inner):
+    """Underscores around prose are formatting; around a code name they are the name."""
+    return any(char.isspace() or ord(char) > 127 for char in inner)
+
+
+def strip_markdown_markers(text):
+    """Remove legacy Markdown markers so the same text can go out as plain text.
+
+    A fallback must never rewrite the answer itself, so a marker that reads as an
+    ordinary character survives: a lone "*" standing between spaces ("2 * 3") or a
+    lone "_" inside a word ("my_var", "__init__"). Paired markers are unwrapped and
+    a leftover marker that was clearly meant as formatting is dropped.
+    """
+    # A link keeps both its label and its URL visible.
+    text = re.sub(r"\[([^\]\n]+)\]\(([^()\s]+)\)", r"\1 (\2)", text)
+
+    def unwrap_underscores(match):
+        inner = match.group(1)
+        return inner if underscore_is_formatting(inner) else match.group(0)
+
+    text = re.sub(r"__(?=\S)([^_\n]*?[^\s_])__(?!\w)", unwrap_underscores, text)
+    text = re.sub(r"(?<![\w])_(?=\S)([^_\n]*?[^\s_])_(?!\w)", unwrap_underscores, text)
+    text = re.sub(r"\*\*(.+?)\*\*", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"`+([^`]+)`+", r"\1", text)
+    text = re.sub(r"(?<!\w)\*(\S(?:[^*\n]*\S)?)\*(?!\w)", r"\1", text)
+
+    kept = []
+    for index, char in enumerate(text):
+        if char not in MARKER_CHARS:
+            kept.append(char)
+            continue
+        if char == "`":
+            continue  # A backtick is always a code marker, never a stray character.
+        before = text[index - 1] if index else " "
+        after = text[index + 1] if index + 1 < len(text) else " "
+        if (before.isspace() and after.isspace()) or (before.isalnum() and after.isalnum()):
+            kept.append(char)
+    return "".join(kept)
+
+
+def is_markdown_parse_error(error):
+    """True when Telegram refused the text because its markdown entities don't parse."""
+    message = str(error).lower()
+    return "entit" in message or "can't parse" in message
+
+
+def log_markdown_fallback():
+    """The reason only: a fallback line must never carry the answer text."""
+    logger.info("Telegram status=markdown_fallback reason=parse_entities")
+
+
+async def _edit_text_with_retry(telegram_message, text, parse_mode=None):
+    """Edit once, with a single bounded flood-control retry.
+
+    Returns "ok", "unchanged", "rate_limited", "parse_rejected", "rejected" or
+    "failed", so a caller can tell a rejected markdown entity from any other failure.
+    """
     for attempt in range(2):
         try:
-            await telegram_message.edit_text(text)
-            return True
+            if parse_mode:
+                await telegram_message.edit_text(text, parse_mode=parse_mode)
+            else:
+                await telegram_message.edit_text(text)
+            return "ok"
         except TelegramRetryAfter as error:
             try:
                 wait_seconds = max(1.0, float(getattr(error, "retry_after", 1)))
@@ -725,16 +790,61 @@ async def safe_edit_message(telegram_message, text):
                 await asyncio.sleep(wait_seconds)
                 continue
             logger.warning("Telegram status=edit_rate_limited")
-            return False
+            return "rate_limited"
         except TelegramBadRequest as error:
             if "not modified" in str(error).lower():
-                return True
+                return "unchanged"
+            if parse_mode and is_markdown_parse_error(error):
+                return "parse_rejected"
             logger.warning("Telegram status=edit_rejected")
-            return False
+            return "rejected"
         except Exception:
             logger.warning("Telegram status=edit_failed")
-            return False
-    return False
+            return "failed"
+    return "failed"
+
+
+async def safe_edit_message(telegram_message, text):
+    """Tolerate no-op edits and keep Telegram flood waits bounded."""
+    return await _edit_text_with_retry(telegram_message, text) in ("ok", "unchanged")
+
+
+async def safe_edit_final_answer(telegram_message, text):
+    """Show the finished answer with markdown, falling back to plain text.
+
+    Streaming edits stay plain on purpose: a partial answer usually has an unclosed
+    entity, and Telegram rejects the whole message when it can't parse one. Only the
+    complete text goes out with a parse mode, and if Telegram still refuses it the
+    same answer goes out as plain text with the markers removed.
+    """
+    status = await _edit_text_with_retry(telegram_message, text, TELEGRAM_MARKDOWN_PARSE_MODE)
+    if status in ("ok", "unchanged"):
+        return True
+    if status != "parse_rejected":
+        return False
+    # Plain text carries no entities, so this retry cannot be refused for parsing.
+    plain = strip_markdown_markers(text)
+    log_markdown_fallback()
+    return await _edit_text_with_retry(telegram_message, plain) in ("ok", "unchanged")
+
+
+async def reply_with_markdown(telegram_message, text):
+    """Send one reply with markdown; a rejected reply falls back to plain text.
+
+    The fallback is per reply, so one unparseable chunk never takes the rest of an
+    answer with it. Any error that is not a parse rejection is re-raised.
+    """
+    try:
+        await telegram_message.reply_text(text, parse_mode=TELEGRAM_MARKDOWN_PARSE_MODE)
+        return True
+    except TelegramBadRequest as error:
+        if not is_markdown_parse_error(error):
+            raise
+        # Plain text carries no entities, so this retry cannot be refused for parsing.
+        plain = strip_markdown_markers(text)
+        log_markdown_fallback()
+        await telegram_message.reply_text(plain)
+        return True
 
 
 async def discard_message(telegram_message):
@@ -795,21 +905,24 @@ async def stream_reply_to_telegram(message, providers, messages, system_instruct
     answer = answer.strip() or EMPTY_ANSWER_TEXT
     chunks = split_message_text(answer)
     first_chunk = chunks[0]
-    if state["shown"] != first_chunk or state["edit_uncertain"]:
-        # Respect the live edit throttle for the final edit as well.
-        wait_seconds = TELEGRAM_EDIT_INTERVAL_SECONDS - (time.monotonic() - state["last_edit"])
-        if wait_seconds > 0:
-            await asyncio.sleep(wait_seconds)
-        if not await safe_edit_message(placeholder, first_chunk):
-            if state["shown"] or state["edit_uncertain"]:
-                # Leave the partial answer; never repost over text Telegram may show.
-                return state["shown"] if save_answer and not state["edit_uncertain"] else ""
-            if not await discard_message(placeholder):
-                return ""  # The final edit may have landed. Don't send a duplicate.
-            await message.reply_text(first_chunk)
+    # Respect the live edit throttle for the final edit as well.
+    wait_seconds = TELEGRAM_EDIT_INTERVAL_SECONDS - (time.monotonic() - state["last_edit"])
+    if wait_seconds > 0:
+        await asyncio.sleep(wait_seconds)
+    # This edit always runs, even when the stream already showed the same text: the
+    # streamed edits are plain, and this is the one that carries the parse mode.
+    # Telegram answers "not modified" when that text and its entities are on screen
+    # already, and that counts as shown.
+    if not await safe_edit_final_answer(placeholder, first_chunk):
+        if state["shown"] or state["edit_uncertain"]:
+            # Leave the partial answer; never repost over text Telegram may show.
+            return state["shown"] if save_answer and not state["edit_uncertain"] else ""
+        if not await discard_message(placeholder):
+            return ""  # The final edit may have landed. Don't send a duplicate.
+        await reply_with_markdown(message, first_chunk)
     for chunk in chunks[1:]:
         try:
-            await message.reply_text(chunk)
+            await reply_with_markdown(message, chunk)
         except Exception:
             logger.warning("Telegram status=continuation_failed")
             break  # The first chunk is already on screen; don't send a second answer.
