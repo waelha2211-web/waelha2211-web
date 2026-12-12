@@ -74,6 +74,20 @@ def positive_seconds(name, default):
         return default
 
 
+def non_negative_seconds(name, default):
+    value = os.getenv(name, "").strip()
+    if not value:
+        return default
+    try:
+        seconds = float(value)
+        if seconds < 0:
+            raise ValueError
+        return seconds
+    except ValueError:
+        logger.warning("Invalid %s; using the default", name)
+        return default
+
+
 def positive_int(name, default):
     value = os.getenv(name, "").strip()
     if not value:
@@ -109,6 +123,12 @@ REPLY_TIMEOUT_SECONDS = 60
 MEMORY_EXTRACTION_TIMEOUT_SECONDS = positive_seconds("MEMORY_EXTRACTION_TIMEOUT_SECONDS", 20)
 # One attempt only, so the whole call is never capped below its single attempt.
 MEMORY_TOTAL_TIMEOUT_SECONDS = max(20.0, MEMORY_EXTRACTION_TIMEOUT_SECONDS)
+# Extraction starts only after the reply is on screen, and waits this long so the
+# provider's free quota has a moment to recover before the second call arrives.
+MEMORY_EXTRACTION_DELAY_SECONDS = non_negative_seconds("MEMORY_EXTRACTION_DELAY_SECONDS", 15)
+# A slow reply means the provider is already under pressure, so that message's
+# extraction is dropped: learning is worth less than the next reply's latency.
+MEMORY_SKIP_IF_REPLY_SLOWER_THAN_SECONDS = positive_seconds("MEMORY_SKIP_IF_REPLY_SLOWER_THAN_SECONDS", 10)
 MEMORY_PROVIDER_ORDER = os.getenv("MEMORY_PROVIDER_ORDER", "").strip()
 PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
 DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq"
@@ -1150,6 +1170,8 @@ MEMORY_EXTRACTION_INSTRUCTION = (
 
 # Background extraction tasks, kept referenced so the loop cannot collect them.
 _background_memory_tasks = set()
+# Users with an extraction still pending or running, so two cannot stack up.
+_memory_extraction_users = set()
 
 
 def decode_memory_items(raw_text):
@@ -1229,14 +1251,41 @@ async def extract_memories_with_model(providers, user_id, text):
     return saved
 
 
+def log_memory_skip(reason):
+    """One INFO line per skipped extraction: the reason only, never the user's text."""
+    logger.info("Memory extraction skipped reason=%s", reason)
+
+
 def schedule_memory_extraction(providers, user_id, text):
-    """Run the extraction call in the background so it never delays the reply."""
+    """Queue one extraction to start after the reply is delivered and the delay passes.
+
+    The wait happens inside the background task, so the caller is never blocked by
+    it. A user with an extraction still waiting or running is skipped outright.
+    """
     if not providers:
         return None
-    task = asyncio.create_task(extract_memories_with_model(providers, user_id, text))
+    if user_id in _memory_extraction_users:
+        log_memory_skip("already_running")
+        return None
+    _memory_extraction_users.add(user_id)
+    task = asyncio.create_task(delayed_memory_extraction(providers, user_id, text))
     _background_memory_tasks.add(task)
     task.add_done_callback(_background_memory_tasks.discard)
+    task.add_done_callback(lambda _task: _memory_extraction_users.discard(user_id))
     return task
+
+
+async def delayed_memory_extraction(providers, user_id, text):
+    """Let the reply settle first, then learn. Failures stay inside this task."""
+    if MEMORY_EXTRACTION_DELAY_SECONDS > 0:
+        await asyncio.sleep(MEMORY_EXTRACTION_DELAY_SECONDS)
+    try:
+        return await extract_memories_with_model(providers, user_id, text)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning("Memory status=extraction_failed")
+        return []
 
 
 async def handle_memory_consent(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1273,10 +1322,15 @@ async def ask_memory_consent(update, context, category, fact):
     )
 
 
-async def maybe_learn_from_message(update, context, text):
+async def maybe_learn_from_message(update, text):
+    """Save the cheap local fact now, and report whether a model call is worth it.
+
+    The model extraction is not started here: it must wait until the reply has
+    been delivered, so the two never compete for the same provider quota.
+    """
     user = update.effective_user
     if not user or not is_memory_learning_enabled(user.id):
-        return
+        return False
     candidate = extract_auto_memory(text)
     if candidate:
         category, fact = candidate
@@ -1286,10 +1340,10 @@ async def maybe_learn_from_message(update, context, text):
             save_smart_memory(user.id, category, fact)
     # A second, structured call can catch several facts, but it is only worth it
     # on messages long enough to plausibly contain something to remember.
-    if len(text.strip()) >= MEMORY_EXTRACTION_MIN_CHARS:
-        schedule_memory_extraction(
-            context.application.bot_data.get("providers", []), user.id, text
-        )
+    if len(text.strip()) < MEMORY_EXTRACTION_MIN_CHARS:
+        log_memory_skip("short_message")
+        return False
+    return True
 
 
 def get_language_style(user_id):
@@ -1580,6 +1634,9 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
     if explicit_name:
         save_user_name(user_id, explicit_name)
     explicit_fact = extract_explicit_memory(prompt)
+    # The regex-only part of learning stays here: it costs no provider call. The
+    # model extraction it reports back waits until the reply is on screen.
+    wants_memory_extraction = False
     if explicit_fact:
         if looks_sensitive_memory(explicit_fact):
             await message.reply_text("ما بحفظ المعلومات الحساسة أو الأسرار ضمن الذاكرة الشخصية.")
@@ -1587,7 +1644,7 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
             add_user_memory(user_id, explicit_fact)
     elif not media_items:
         try:
-            await maybe_learn_from_message(update, context, prompt)
+            wants_memory_extraction = await maybe_learn_from_message(update, prompt)
         except Exception:
             logger.warning("Memory status=automatic_extraction_failed")
 
@@ -1597,9 +1654,11 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
     save_conversation_message(chat_id, user_id, "user", prompt)
     save_message(chat_id, "user", prompt)
     providers = context.application.bot_data["providers"]
+    reply_started = time.monotonic()
     answer = await stream_reply_to_telegram(
         message, providers, (history, prompt, media_items), system_instruction, deadline=deadline,
     )
+    reply_seconds = time.monotonic() - reply_started
     if answer:
         try:
             save_conversation_message(chat_id, user_id, "assistant", answer)
@@ -1607,6 +1666,12 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
         except Exception:
             # The answer is already on screen. Don't follow it with a second reply.
             logger.warning("Conversation status=save_failed")
+    # Only now, with the answer delivered, may the memory call be scheduled.
+    if wants_memory_extraction:
+        if reply_seconds > MEMORY_SKIP_IF_REPLY_SLOWER_THAN_SECONDS:
+            log_memory_skip("slow_reply")
+        else:
+            schedule_memory_extraction(providers, user_id, prompt)
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text or not update.effective_chat or not update.effective_user:
