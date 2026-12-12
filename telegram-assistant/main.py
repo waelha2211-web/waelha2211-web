@@ -121,6 +121,10 @@ STORED_MEMORY_MAX_CHARS = 6000
 
 PROVIDER_COOLDOWN_SECONDS = positive_seconds("PROVIDER_COOLDOWN_SECONDS", 60)
 FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds("FIRST_TEXT_TIMEOUT_SECONDS", 15)
+# A provider that accepts the stream and then goes quiet must not hold the whole
+# reply budget. Every gap between fragments is capped by this value, including
+# the gap before the first one, and a longer gap ends that provider's stream.
+STREAM_STALL_TIMEOUT_SECONDS = positive_seconds("STREAM_STALL_TIMEOUT_SECONDS", 20)
 REPLY_TIMEOUT_SECONDS = 60
 # Memory extraction is a background call with its own budget and its own provider
 # preference, so a slow memory answer can never slow down or cool down a reply.
@@ -162,6 +166,14 @@ class ProviderRefusal(Exception):
     """A provider rejected the content on safety grounds; don't shop for a different answer."""
 
 
+class StreamStall(Exception):
+    """A streaming provider sent nothing for longer than the stall guard allows."""
+
+    def __init__(self, silence_ms):
+        self.silence_ms = silence_ms
+        super().__init__("stalled")
+
+
 def provider_error_status(error):
     code_aliases = {
         "resource_exhausted": 429, "rate_limit_exceeded": 429, "rate_limit_error": 429,
@@ -180,6 +192,8 @@ def provider_error_status(error):
         seen.add(id(current))
         if isinstance(current, ProviderFailure):
             return current.status
+        if isinstance(current, StreamStall):
+            return "stalled"
         if isinstance(current, ProviderRefusal):
             return "refusal"
         response = getattr(current, "response", None)
@@ -212,7 +226,7 @@ def is_server_error(status):
 def combined_provider_status(statuses):
     if 429 in statuses:
         return 429
-    if any(is_server_error(status) or status in ("timeout", "network") for status in statuses):
+    if any(is_server_error(status) or status in ("timeout", "network", "stalled") for status in statuses):
         return 503
     return statuses[-1] if statuses else "not_configured"
 
@@ -242,7 +256,7 @@ class ReplyProvider:
             self.server_failures += 1
         else:
             self.server_failures = 0
-        if status in (401, 402, 429, "timeout", "network") or self.server_failures >= 2:
+        if status in (401, 402, 429, "timeout", "network", "stalled") or self.server_failures >= 2:
             self.cool_until = time.monotonic() + PROVIDER_COOLDOWN_SECONDS
             self.cool_status = status
             logger.warning("Provider %s cooling down: status=%s", self.name, status)
@@ -527,11 +541,23 @@ async def openai_fragments(provider, model, messages, system_instruction):
         raise ProviderFailure("network")
 
 
-async def next_fragment(fragments, deadline):
-    remaining = deadline - time.monotonic()
+async def next_fragment(fragments, deadline, stall_timeout=None):
+    """The next fragment, bounded by the attempt deadline and the stall guard.
+
+    A gap that runs past `stall_timeout` raises StreamStall with how long it stayed
+    silent; the deadline itself still raises asyncio.TimeoutError. A reply whose
+    fragments keep arriving is never cut, however long it runs in total.
+    """
+    started = time.monotonic()
+    remaining = deadline - started
     if remaining <= 0:
         raise asyncio.TimeoutError
-    return await asyncio.wait_for(anext(fragments), timeout=remaining)
+    if stall_timeout is None or stall_timeout >= remaining:
+        return await asyncio.wait_for(anext(fragments), timeout=remaining)
+    try:
+        return await asyncio.wait_for(anext(fragments), timeout=stall_timeout)
+    except asyncio.TimeoutError:
+        raise StreamStall((time.monotonic() - started) * 1000) from None
 
 
 def provider_models(provider):
@@ -541,19 +567,17 @@ def provider_models(provider):
     return list(provider.models)
 
 
-def model_first_text_deadline(first_text_deadline, index, count):
+def model_first_text_deadline(first_text_deadline, deadline, index):
     """First-text deadline for one model attempt inside a provider.
 
-    Later models keep a share of the provider's first-text budget, the way the
-    Gemini path already shares it between its primary and its fallback: with two
-    models the primary loses one third. The reserve never takes more than two
-    thirds of the budget, so every attempt still gets at least a third of it.
+    The first model always gets the full FIRST_TEXT_TIMEOUT_SECONDS, so no later
+    model can shorten its deadline. Each later model gets the same first-text
+    deadline applied again inside whatever is left of the provider's reply
+    budget: at most FIRST_TEXT_TIMEOUT_SECONDS, and never past `deadline`.
     """
-    remaining = count - 1 - index
-    if remaining <= 0:
+    if index == 0:
         return first_text_deadline
-    reserve = min(FIRST_TEXT_TIMEOUT_SECONDS / 3 * remaining, FIRST_TEXT_TIMEOUT_SECONDS * 2 / 3)
-    return first_text_deadline - reserve
+    return min(deadline, time.monotonic() + FIRST_TEXT_TIMEOUT_SECONDS)
 
 
 def log_model_attempt(provider_name, model, status, started):
@@ -561,6 +585,14 @@ def log_model_attempt(provider_name, model, status, started):
     logger.info(
         "Provider %s model=%s status=%s latency_ms=%d",
         provider_name, model, status, (time.monotonic() - started) * 1000,
+    )
+
+
+def log_model_stall(provider_name, model, silence_ms):
+    """One INFO line when the stall guard aborts a stream: no user text."""
+    logger.info(
+        "Provider %s model=%s status=stalled silence_ms=%d",
+        provider_name, model, int(silence_ms),
     )
 
 
@@ -578,14 +610,17 @@ async def stream_reply(provider, messages, system_instruction, on_delta, *, dead
             if provider.name == "gemini"
             else openai_fragments(provider, model, messages, system_instruction)
         )
-        first_deadline = model_first_text_deadline(first_text_deadline, index, len(models))
+        first_deadline = model_first_text_deadline(first_text_deadline, deadline, index)
         emitted = False
         prefix = ""
         try:
             async with aclosing(fragments):
                 while True:
                     try:
-                        fragment = await next_fragment(fragments, deadline if emitted else first_deadline)
+                        fragment = await next_fragment(
+                            fragments, deadline if emitted else first_deadline,
+                            STREAM_STALL_TIMEOUT_SECONDS,
+                        )
                     except StopAsyncIteration:
                         log_model_attempt(provider.name, model, "ok", started)
                         return
@@ -598,8 +633,14 @@ async def stream_reply(provider, messages, system_instruction, on_delta, *, dead
                     if on_delta is not None:
                         await on_delta(fragment)
         except Exception as error:
-            status = provider_error_status(error)
-            log_model_attempt(provider.name, model, status, started)
+            if isinstance(error, StreamStall):
+                # The guard already judged this stream dead, so the silence line
+                # replaces the usual per-attempt line instead of joining it.
+                log_model_stall(provider.name, model, error.silence_ms)
+                status = "stalled"
+            else:
+                status = provider_error_status(error)
+                log_model_attempt(provider.name, model, status, started)
             if status == "refusal":
                 raise ProviderRefusal from None
             if emitted or status in (401, 402, "network"):
@@ -608,7 +649,7 @@ async def stream_reply(provider, messages, system_instruction, on_delta, *, dead
     if 429 in statuses:
         raise ProviderFailure(429)
     for status in reversed(statuses):
-        if is_server_error(status) or status == "timeout":
+        if is_server_error(status) or status in ("timeout", "stalled"):
             raise ProviderFailure(status)
     raise ProviderFailure(combined_provider_status(statuses))
 
