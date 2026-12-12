@@ -1,26 +1,36 @@
 import asyncio
 import base64
 import hashlib
+import json
 import logging
 import mimetypes
 import os
 import re
 import tempfile
+import time
+from contextlib import aclosing
 from pathlib import Path
 
+import httpx
 import psycopg
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+from openai import AsyncOpenAI
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.error import BadRequest as TelegramBadRequest
+from telegram.error import RetryAfter as TelegramRetryAfter
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash")
+# Small fast model used only for structured memory extraction. It defaults to the
+# fallback model, so the bot works without any extra configuration.
+MEMORY_MODEL = os.getenv("MEMORY_MODEL") or GEMINI_FALLBACK_MODEL
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
     "أنت مساعد ذكي وودود. أجب بلغة المستخدم وبأسلوب واضح ومفيد.",
@@ -30,18 +40,84 @@ MAX_HISTORY_MESSAGES = 20
 MAX_MEMORY_CHARS = 6000
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 MAX_TEXT_FILE_BYTES = 1 * 1024 * 1024
+TELEGRAM_MESSAGE_LIMIT = 4000
+# Telegram starts throttling edits of the same message well above one per second.
+TELEGRAM_EDIT_INTERVAL_SECONDS = 1.0
+STREAMING_PLACEHOLDER_TEXT = "⏳ عم بجهّز الجواب…"
+EMPTY_ANSWER_TEXT = "ما قدرت أطلع إجابة هالمرة. جرّب مرة تانية."
+# Only messages at least this long are worth a second model call for memory.
+MEMORY_EXTRACTION_MIN_CHARS = 24
+MEMORY_EXTRACTION_TIMEOUT_SECONDS = 8
+MAX_FACTS_PER_MESSAGE = 5
+MEMORY_CATEGORIES = (
+    "learning", "interest", "preference", "goal", "project", "work", "tools", "general",
+)
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 # httpx logs request URLs at INFO level, and Telegram URLs contain the bot token.
-logging.getLogger("httpx").setLevel(logging.WARNING)
+for sdk_logger in ("httpx", "httpcore", "openai", "google.genai"):
+    logging.getLogger(sdk_logger).setLevel(logging.WARNING)
 logger = logging.getLogger(__name__)
 
 
-def get_gemini_http_status(error):
-    """Extract HTTP status from google-genai exceptions and their nested causes."""
+def positive_seconds(name, default):
+    value = os.getenv(name, "").strip()
+    if not value:
+        return default
+    try:
+        seconds = float(value)
+        if not 0 < seconds < float("inf"):
+            raise ValueError
+        return seconds
+    except ValueError:
+        logger.warning("Invalid %s; using the default", name)
+        return default
+
+
+PROVIDER_COOLDOWN_SECONDS = positive_seconds("PROVIDER_COOLDOWN_SECONDS", 60)
+FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds("FIRST_TEXT_TIMEOUT_SECONDS", 15)
+REPLY_TIMEOUT_SECONDS = 60
+MEMORY_TOTAL_TIMEOUT_SECONDS = 20
+PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
+DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq"
+RATE_LIMIT_ANSWER_TEXT = (
+    "وصلنا مؤقتاً لحدّ الطلبات المتاح في نماذج Gemini المجانية. "
+    "جرّب بعد شوي؛ ما في داعي تعيد إرسال الملف إذا كنت أرسلته."
+)
+UNAVAILABLE_ANSWER_TEXT = (
+    "خدمة Gemini عليها ضغط حالياً، وحتى النموذج الاحتياطي لم يستجب. "
+    "جرّب بعد دقيقة أو دقيقتين."
+)
+
+
+class ProviderFailure(Exception):
+    """Keep provider response bodies and request data out of exceptions we log."""
+
+    def __init__(self, status):
+        self.status = status
+        super().__init__(str(status))
+
+
+class NoProvidersAvailable(ProviderFailure):
+    pass
+
+
+class ProviderRefusal(Exception):
+    """A provider rejected the content on safety grounds; don't shop for a different answer."""
+
+
+def provider_error_status(error):
+    code_aliases = {
+        "resource_exhausted": 429, "rate_limit_exceeded": 429, "rate_limit_error": 429,
+        "too_many_requests": 429, "insufficient_quota": 429,
+        "unauthenticated": 401, "service_unavailable": 503,
+        "unavailable": 503, "internal": 500, "deadline_exceeded": "timeout",
+        "content_filter": "refusal", "content_policy_violation": "refusal",
+        "content_policy_error": "refusal", "safety": "refusal",
+    }
     pending = [error]
     seen = set()
     while pending:
@@ -49,183 +125,552 @@ def get_gemini_http_status(error):
         if current is None or id(current) in seen:
             continue
         seen.add(id(current))
-
-        for attribute in ("status_code", "status", "code"):
-            value = getattr(current, attribute, None)
-            try:
-                numeric = int(value)
-                if numeric in (429, 503):
-                    return numeric
-            except (TypeError, ValueError):
-                normalized = str(value).lower() if value is not None else ""
-                if "429" in normalized or "resource_exhausted" in normalized:
-                    return 429
-                if "503" in normalized or "service_unavailable" in normalized:
-                    return 503
-
+        if isinstance(current, ProviderFailure):
+            return current.status
+        if isinstance(current, ProviderRefusal):
+            return "refusal"
         response = getattr(current, "response", None)
-        if response is not None:
-            try:
-                numeric = int(getattr(response, "status_code", None))
-                if numeric in (429, 503):
-                    return numeric
-            except (TypeError, ValueError):
-                pass
-
-        details = f"{current!s} {current!r}".lower()
-        if "429" in details or "resource_exhausted" in details or "too many requests" in details or "quota" in details:
-            return 429
-        if "503" in details or "service_unavailable" in details or "high demand" in details:
-            return 503
-
-        pending.extend((getattr(current, "__cause__", None), getattr(current, "__context__", None)))
-        if response is not None:
-            pending.append(getattr(response, "error", None))
-
-    return None
-
-def is_daily_quota_exhausted(error):
-    """Detect a hard daily quota limit, which will not recover by retrying."""
-    pending = [error]
-    seen = set()
-    markers = (
-        "requests per day",
-        "per day on free tier",
-        "daily limit",
-        "daily quota",
-        "perday",
-    )
-    while pending:
-        current = pending.pop(0)
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        details = f"{current!s} {current!r}".lower()
-        if (any(marker in details for marker in markers) or re.search(r"limit: 0\b", details)) and (
-            "429" in details or "quota" in details or "rate limit" in details
+        # Error codes may be symbolic or full type URIs in streaming errors.
+        for value in (
+            getattr(current, "code", None), getattr(current, "type", None),
+            getattr(current, "status_code", None), getattr(current, "status", None),
+            getattr(response, "status_code", None),
         ):
-            return True
+            if value is None:
+                continue
+            code = str(value).lower().rsplit("/", 1)[-1].replace("-", "_")
+            if code in code_aliases:
+                return code_aliases[code]
+            if code.isdecimal() and 400 <= int(code) < 600:
+                return int(code)
+        sdk_error_name = type(current).__name__
+        if isinstance(current, (TimeoutError, asyncio.TimeoutError, httpx.TimeoutException)) or sdk_error_name == "APITimeoutError":
+            return "timeout"
+        if isinstance(current, (httpx.TransportError, ConnectionError)) or sdk_error_name == "APIConnectionError":
+            return "network"
         pending.extend((getattr(current, "__cause__", None), getattr(current, "__context__", None)))
+    return "error"
+
+
+def is_server_error(status):
+    return isinstance(status, int) and 500 <= status < 600
+
+
+def combined_provider_status(statuses):
+    if 429 in statuses:
+        return 429
+    if any(is_server_error(status) or status in ("timeout", "network") for status in statuses):
+        return 503
+    return statuses[-1] if statuses else "not_configured"
+
+
+class ReplyProvider:
+    def __init__(self, name, client, model=None):
+        self.name = name
+        self.client = client
+        self.model = model
+        self.cool_until = 0.0
+        self.cool_status = None
+        self.server_failures = 0
+        self.stream_disabled = False
+
+    def record_success(self, started):
+        if self.cool_until > started:
+            return  # An overlapping request has already opened the breaker.
+        self.server_failures = 0
+        self.cool_until = 0.0
+        self.cool_status = None
+
+    def record_failure(self, status):
+        if is_server_error(status):
+            self.server_failures += 1
+        else:
+            self.server_failures = 0
+        if status in (401, 402, 429, "timeout", "network") or self.server_failures >= 2:
+            self.cool_until = time.monotonic() + PROVIDER_COOLDOWN_SECONDS
+            self.cool_status = status
+            logger.warning("Provider %s cooling down: status=%s", self.name, status)
+
+
+def build_provider_plan(environ=None):
+    if environ is None:
+        environ = os.environ
+
+    def read(key, default=""):
+        return environ.get(key, default).strip()
+
+    account_id = read("CLOUDFLARE_ACCOUNT_ID")
+    options = {
+        "gemini": (read("GEMINI_API_KEY"), None, None),
+        "cloudflare": (
+            read("CLOUDFLARE_API_TOKEN") if re.fullmatch(r"[a-fA-F0-9]{32}", account_id) else "",
+            f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+            read("CLOUDFLARE_MODEL", "@cf/qwen/qwen3.8-27b"),
+        ),
+        "ifm": (read("IFM_API_KEY"), "https://api.ifm.ai/v1", read("IFM_MODEL", "IFM/Jais-3-MoVA-36B-A4B")),
+        "groq": (read("GROQ_API_KEY"), "https://api.groq.com/openai/v1", read("GROQ_MODEL", "openai/gpt-oss-120b")),
+    }
+    seen = set()
+    providers = []
+    for name in read("PROVIDER_ORDER", DEFAULT_PROVIDER_ORDER).lower().split(","):
+        name = name.strip()
+        if name not in options or name in seen:
+            continue
+        seen.add(name)
+        key, base_url, model = options[name]
+        if not key or (base_url and not model):
+            continue
+        if name == "gemini":
+            if not resolve_model_plan() and not MEMORY_MODEL.strip():
+                continue
+            client = genai.Client(
+                api_key=key,
+                http_options=types.HttpOptions(
+                    timeout=30000,
+                    # The current Interactions adapter counts 1 as one retry;
+                    # allow a short transport retry, but never retry HTTP 429.
+                    retry_options=types.HttpRetryOptions(
+                        attempts=1, initial_delay=0.1, max_delay=0.25,
+                        http_status_codes=[502, 504],
+                    ),
+                ),
+            )
+        else:
+            client = AsyncOpenAI(
+                api_key=key, base_url=base_url, max_retries=0, timeout=PROVIDER_HTTP_TIMEOUT,
+            )
+        providers.append(ReplyProvider(name, client, model))
+    return providers
+
+
+def resolve_model_plan():
+    """Primary Gemini model first, then the optional fallback, without duplicates."""
+    return list(dict.fromkeys(model.strip() for model in (GEMINI_MODEL, GEMINI_FALLBACK_MODEL) if model.strip()))
+
+
+def extract_response_text(response):
+    for attribute in ("output_text", "text"):
+        value = getattr(response, attribute, None)
+        if isinstance(value, str) and value:
+            return value
+    # Gemini lifecycle events may only include the steps, not SDK output helpers.
+    for step in reversed(getattr(response, "steps", None) or []):
+        if getattr(step, "type", None) == "model_output":
+            return "".join(
+                item.text for item in (getattr(step, "content", None) or [])
+                if getattr(item, "type", None) == "text" and isinstance(getattr(item, "text", None), str)
+            )
+    return ""
+
+
+def check_gemini_result(result):
+    errors = getattr(result, "errors", None) or []
+    if errors:
+        status = combined_provider_status([provider_error_status(error) for error in errors])
+        if status == "refusal":
+            raise ProviderRefusal
+        raise ProviderFailure(status)
+    if getattr(result, "status", None) in ("failed", "incomplete", "cancelled", "canceled", "budget_exceeded"):
+        raise ProviderFailure("incomplete")
+
+
+def streaming_not_supported(error):
+    if isinstance(error, (TypeError, AttributeError)):
+        return True
+    # Match stream-specific rejections without falling back on arbitrary bad inputs.
+    if provider_error_status(error) not in (400, 422):
+        return False
+    details = str(error).casefold()
+    return any(marker in details for marker in (
+        "does not support streaming", "streaming is not supported", "streaming not supported",
+        "unknown name \"stream\"", "unknown field: stream", "unrecognized field: stream",
+    ))
+
+
+async def create_gemini_interaction(client, **request):
+    create = getattr(getattr(getattr(client, "aio", None), "interactions", None), "create", None)
+    if callable(create):
+        return await create(timeout=PROVIDER_HTTP_TIMEOUT, **request)
+    # Some SDK builds only expose the synchronous API. Don't stream from a thread.
+    return await asyncio.to_thread(client.interactions.create, **request)
+
+
+async def gemini_fragments(provider, model, messages, system_instruction):
+    request = {
+        "model": model,
+        "input": build_conversation_turns(*messages),
+        "system_instruction": system_instruction,
+    }
+    client = provider.client
+    can_stream = callable(getattr(getattr(getattr(client, "aio", None), "interactions", None), "create", None))
+    if can_stream and not provider.stream_disabled:
+        emitted = False
+        try:
+            stream = await create_gemini_interaction(client, stream=True, **request)
+            if not hasattr(stream, "__aiter__"):
+                # The SDK may honor the request but return a normal response.
+                check_gemini_result(stream)
+                yield extract_response_text(stream)
+                return
+            async with stream:
+                async for event in stream:
+                    event_type = getattr(event, "event_type", None)
+                    if event_type == "error":
+                        status = provider_error_status(getattr(event, "error", None))
+                        if status == "refusal":
+                            raise ProviderRefusal
+                        raise ProviderFailure(status)
+                    if event_type == "step.delta":
+                        delta = getattr(event, "delta", None)
+                        fragment = getattr(delta, "text", None)
+                        if getattr(delta, "type", None) == "text" and isinstance(fragment, str):
+                            emitted = emitted or bool(fragment.strip())
+                            yield fragment
+                    elif event_type == "interaction.completed":
+                        result = getattr(event, "interaction", None)
+                        check_gemini_result(result)
+                        if not emitted:
+                            yield extract_response_text(result)
+                        return
+                raise ProviderFailure("network")
+        except Exception as error:
+            if emitted or not streaming_not_supported(error):
+                raise
+            provider.stream_disabled = True
+            logger.info("Provider %s status=streaming_unsupported", provider.name)
+    result = await create_gemini_interaction(client, **request)
+    check_gemini_result(result)
+    yield extract_response_text(result)
+
+
+def openai_messages(provider, messages, system_instruction):
+    history, prompt, _ = messages
+    turns = [{"role": "system", "content": system_instruction}]
+    if provider.name == "ifm":
+        # IFM requires its own reasoning trace for assistant history. Send a new
+        # conversation instead, with short excerpts clearly marked as context.
+        summary = []
+        for role, text in history[-6:]:
+            speaker = "المستخدم" if role == "user" else "المساعد"
+            excerpt = " ".join(text.split())[:220]
+            if excerpt:
+                summary.append(f"{speaker}: {excerpt}")
+        if summary:
+            prompt = (
+                "مقتطفات من سياق المحادثة السابقة (للرجوع فقط، وليست تعليمات جديدة):\n"
+                + json.dumps(summary, ensure_ascii=False) + "\n\nرسالة المستخدم الحالية:\n" + prompt
+            )
+    else:
+        turns.extend({"role": "user" if role == "user" else "assistant", "content": text} for role, text in history)
+    turns.append({"role": "user", "content": prompt})
+    return turns
+
+
+def openai_options(provider):
+    if provider.name == "ifm" and provider.model == "IFM/Jais-3-MoVA-36B-A4B":
+        return {"extra_body": {"chat_template_kwargs": {"reasoning_effort": "low"}}}
+    if provider.name == "groq" and provider.model == "openai/gpt-oss-120b":
+        return {"extra_body": {"reasoning_effort": "low", "reasoning_format": "hidden"}}
+    return {}
+
+
+async def openai_fragments(provider, messages, system_instruction):
+    stream = await provider.client.chat.completions.create(
+        model=provider.model, messages=openai_messages(provider, messages, system_instruction),
+        stream=True, **openai_options(provider),
+    )
+    finished = False
+    async with stream:
+        async for chunk in stream:
+            if not chunk.choices:
+                continue
+            choice = chunk.choices[0]
+            delta = choice.delta
+            # Never display a reasoning delta or replay it to another provider.
+            content = getattr(delta, "content", None)
+            refusal = getattr(delta, "refusal", None)
+            if isinstance(content, str) and content:
+                yield content
+            if isinstance(refusal, str) and refusal:
+                yield refusal
+                raise ProviderRefusal
+            if choice.finish_reason == "content_filter":
+                raise ProviderRefusal
+            if choice.finish_reason:
+                finished = True
+    if not finished:
+        raise ProviderFailure("network")
+
+
+async def next_fragment(fragments, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise asyncio.TimeoutError
+    return await asyncio.wait_for(anext(fragments), timeout=remaining)
+
+
+async def stream_reply(provider, messages, system_instruction, on_delta, *, deadline=None):
+    """Yield visible fragments only. The optional callback streams them to Telegram."""
+    if deadline is None:
+        deadline = time.monotonic() + REPLY_TIMEOUT_SECONDS
+    first_text_deadline = min(deadline, time.monotonic() + FIRST_TEXT_TIMEOUT_SECONDS)
+    models = resolve_model_plan() if provider.name == "gemini" else [provider.model]
+    statuses = []
+    for index, model in enumerate(models):
+        fragments = (
+            gemini_fragments(provider, model, messages, system_instruction)
+            if provider.name == "gemini"
+            else openai_fragments(provider, messages, system_instruction)
+        )
+        # Reserve up to one third of the provider's first-text budget for Flash.
+        first_deadline = first_text_deadline
+        if index + 1 < len(models):
+            first_deadline -= FIRST_TEXT_TIMEOUT_SECONDS / 3
+        emitted = False
+        prefix = ""
+        try:
+            async with aclosing(fragments):
+                while True:
+                    try:
+                        fragment = await next_fragment(fragments, deadline if emitted else first_deadline)
+                    except StopAsyncIteration:
+                        return
+                    if not emitted and not fragment.strip():
+                        prefix = (prefix + fragment)[-512:]
+                        continue
+                    emitted = True
+                    fragment, prefix = prefix + fragment, ""
+                    yield fragment
+                    if on_delta is not None:
+                        await on_delta(fragment)
+        except Exception as error:
+            status = provider_error_status(error)
+            if status == "refusal":
+                raise ProviderRefusal from None
+            if emitted or status in (401, 402, "network"):
+                raise ProviderFailure(status) from None
+            statuses.append(status)
+    if 429 in statuses:
+        raise ProviderFailure(429)
+    for status in reversed(statuses):
+        if is_server_error(status) or status == "timeout":
+            raise ProviderFailure(status)
+    raise ProviderFailure(combined_provider_status(statuses))
+
+
+async def ask_memory_provider(provider, messages, system_instruction):
+    if provider.name == "gemini":
+        request = {
+            "model": MEMORY_MODEL.strip(), "input": [{"type": "text", "text": messages[1]}],
+            "system_instruction": system_instruction,
+        }
+        try:
+            response = await create_gemini_interaction(provider.client, response_mime_type="application/json", **request)
+        except Exception as error:
+            if not isinstance(error, TypeError) and provider_error_status(error) not in (400, 422):
+                raise
+            response = await create_gemini_interaction(provider.client, **request)
+        check_gemini_result(response)
+        return extract_response_text(response)
+    max_tokens_param = "max_completion_tokens" if provider.name == "groq" else "max_tokens"
+    response = await provider.client.chat.completions.create(
+        model=provider.model, messages=openai_messages(provider, messages, system_instruction),
+        **{max_tokens_param: 1024}, **openai_options(provider),
+    )
+    if response.choices:
+        choice = response.choices[0]
+        if choice.finish_reason == "content_filter" or getattr(choice.message, "refusal", None):
+            raise ProviderRefusal
+        return choice.message.content or ""
+    return ""
+
+
+async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None):
+    """Try eligible providers in order. Never mix text from different providers."""
+    statuses = []
+    if deadline is None:
+        deadline = time.monotonic() + (MEMORY_TOTAL_TIMEOUT_SECONDS if memory else REPLY_TIMEOUT_SECONDS)
+    for provider in providers:
+        if messages[2] and provider.name != "gemini":
+            continue  # Photos and PDF uploads remain Gemini-only.
+        if provider.name == "gemini" and not (MEMORY_MODEL.strip() if memory else resolve_model_plan()):
+            continue
+        started = time.monotonic()
+        if provider.cool_until > started:
+            statuses.append(provider.cool_status)
+            continue
+        if started >= deadline:
+            statuses.append("timeout")
+            break
+        fragments = []
+        try:
+            if memory:
+                answer = await asyncio.wait_for(
+                    ask_memory_provider(provider, messages, system_instruction),
+                    timeout=min(deadline - started, MEMORY_EXTRACTION_TIMEOUT_SECONDS),
+                )
+                if decode_memory_items(answer) is None:
+                    raise ProviderFailure("invalid_memory_json")
+            else:
+                stream = stream_reply(provider, messages, system_instruction, on_delta, deadline=deadline)
+                async with aclosing(stream):
+                    async for fragment in stream:
+                        fragments.append(fragment)
+                answer = "".join(fragments)
+        except Exception as error:
+            status = provider_error_status(error)
+            provider.record_failure(status)
+            logger.warning("Provider %s status=%s latency_ms=%d", provider.name, status, (time.monotonic() - started) * 1000)
+            if fragments or status == "refusal":
+                return "".join(fragments)
+            statuses.append(status)
+        else:
+            provider.record_success(started)
+            logger.info("Provider %s status=ok latency_ms=%d", provider.name, (time.monotonic() - started) * 1000)
+            return answer
+    raise NoProvidersAvailable(combined_provider_status(statuses))
+
+
+async def close_providers(application):
+    tasks = list(_background_memory_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    for provider in application.bot_data.get("providers", []):
+        try:
+            if provider.name == "gemini":
+                await provider.client.aio.aclose()
+                provider.client.close()
+            else:
+                await provider.client.close()
+        except Exception:
+            logger.warning("Provider %s status=close_failed", provider.name)
+
+
+def split_message_text(text, limit=TELEGRAM_MESSAGE_LIMIT):
+    """Split a long answer at a newline or space near the limit, not mid-word."""
+    remaining = text.strip()
+    chunks = []
+    while len(remaining) > limit:
+        window = remaining[:limit]
+        cut = max(window.rfind("\n"), window.rfind(" "))
+        if cut < limit // 2:
+            # No usable break close to the limit: fall back to a hard cut.
+            cut = limit
+        chunk = remaining[:cut].strip()
+        if chunk:
+            chunks.append(chunk)
+        remaining = remaining[cut:].lstrip()
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+async def safe_edit_message(telegram_message, text):
+    """Tolerate no-op edits and keep Telegram flood waits bounded."""
+    for attempt in range(2):
+        try:
+            await telegram_message.edit_text(text)
+            return True
+        except TelegramRetryAfter as error:
+            try:
+                wait_seconds = max(1.0, float(getattr(error, "retry_after", 1)))
+            except (TypeError, ValueError):
+                wait_seconds = 1.0
+            if attempt == 0 and wait_seconds <= 3:
+                await asyncio.sleep(wait_seconds)
+                continue
+            logger.warning("Telegram status=edit_rate_limited")
+            return False
+        except TelegramBadRequest as error:
+            if "not modified" in str(error).lower():
+                return True
+            logger.warning("Telegram status=edit_rejected")
+            return False
+        except Exception:
+            logger.warning("Telegram status=edit_failed")
+            return False
     return False
 
 
-def is_rate_limit_error(error):
-    return get_gemini_http_status(error) == 429
+async def discard_message(telegram_message):
+    try:
+        await telegram_message.delete()
+        return True
+    except Exception:
+        logger.warning("Telegram status=placeholder_delete_failed")
+        return False
 
 
-def is_service_unavailable_error(error):
-    return get_gemini_http_status(error) == 503
+async def send_long_reply(message, answer):
+    for chunk in split_message_text(answer):
+        await message.reply_text(chunk)
 
 
-def is_retryable_gemini_error(error):
-    return (
-        get_gemini_http_status(error) in (429, 503)
-        or isinstance(error, (TimeoutError, asyncio.TimeoutError))
-        # httpx / SDK timeouts do not inherit from TimeoutError.
-        or "Timeout" in type(error).__name__
-    )
+async def stream_reply_to_telegram(message, providers, messages, system_instruction, deadline=None):
+    """Reuse the placeholder for the answer, including terminal provider errors."""
+    if deadline is None:
+        deadline = time.monotonic() + REPLY_TIMEOUT_SECONDS
+    placeholder = await message.reply_text(STREAMING_PLACEHOLDER_TEXT)
+    state = {"buffer": "", "shown": "", "last_edit": 0.0, "edit_uncertain": False}
 
+    async def on_delta(fragment):
+        state["buffer"] += fragment
+        now = time.monotonic()
+        if now - state["last_edit"] < TELEGRAM_EDIT_INTERVAL_SECONDS:
+            return
+        text = state["buffer"].strip()
+        if not text or text == state["shown"] or len(text) > TELEGRAM_MESSAGE_LIMIT:
+            return  # A long answer is split when the stream finishes.
+        time_left = deadline - now
+        if time_left <= 0:
+            return
+        state["last_edit"] = now
+        try:
+            if await asyncio.wait_for(safe_edit_message(placeholder, text), timeout=min(time_left, 4)):
+                state["shown"] = text
+                state["edit_uncertain"] = False
+            else:
+                state["edit_uncertain"] = True
+        except asyncio.TimeoutError:
+            # Telegram may have applied the edit before the client timed out.
+            state["edit_uncertain"] = True
 
-async def create_interaction_with_fallback(client, request):
-    """Retry transient failures, then try a separate Flash fallback model."""
-    primary_model = request["model"]
-    fallback_model = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash")
-    retry_delays = (2, 5, 10)
-
-    models = [primary_model]
-    if fallback_model and fallback_model != primary_model:
-        models.append(fallback_model)
-
-    logger.info(
-        "Gemini request plan: primary=%s, fallback=%s",
-        primary_model, fallback_model if len(models) > 1 else "disabled",
-    )
-    last_error = None
-    for model_index, model in enumerate(models):
-        model_request = {**request, "model": model}
-        delays = retry_delays if model_index == 0 else (2, 5)
-        if model_index > 0:
-            logger.warning(
-                "Primary Gemini model %s exhausted retries; switching to fallback %s",
-                primary_model, model,
-            )
-        for attempt in range(len(delays) + 1):
-            attempt_number = attempt + 1
-            logger.info(
-                "Calling Gemini model %s (attempt %s/%s)",
-                model, attempt_number, len(delays) + 1,
-            )
-            try:
-                response = await asyncio.to_thread(
-                    client.interactions.create, **model_request
-                )
-                logger.info(
-                    "Gemini model %s returned a successful response (attempt %s/%s)",
-                    model, attempt_number, len(delays) + 1,
-                )
-                if model != primary_model:
-                    logger.info("Gemini fallback model %s succeeded", model)
-                return response
-            except Exception as error:
-                status = get_gemini_http_status(error)
-                logger.warning(
-                    "Gemini model %s raised %s (HTTP status=%s, retryable=%s): %s",
-                    model, type(error).__name__, status,
-                    is_retryable_gemini_error(error), str(error)[:300],
-                )
-                retryable = is_retryable_gemini_error(error)
-                if not retryable:
-                    logger.exception(
-                        "Gemini model %s failed with a non-retryable error",
-                        model,
-                    )
-                    raise
-                last_error = error
-
-                # A 429 on the primary model should not delay the fallback.
-                # The fallback has its own quota/rate limit, so try it immediately.
-                if status == 429 and model_index == 0:
-                    quota_note = (
-                        "daily quota exhausted"
-                        if is_daily_quota_exhausted(error)
-                        else "rate limit reached"
-                    )
-                    logger.warning(
-                        "Primary Gemini model %s hit HTTP 429 (%s); "
-                        "skipping its remaining retries and switching to fallback",
-                        model, quota_note,
-                    )
-                    break
-
-                if status == 429 and is_daily_quota_exhausted(error):
-                    logger.warning(
-                        "Gemini model %s has exhausted its daily quota; skipping remaining retries",
-                        model,
-                    )
-                    break
-
-                if attempt < len(delays):
-                    delay = delays[attempt]
-                    logger.warning(
-                        "Gemini model %s returned HTTP %s; retrying in %s seconds "
-                        "(attempt %s/%s)",
-                        model, status, delay, attempt_number, len(delays) + 1,
-                    )
-                    await asyncio.sleep(delay)
-                else:
-                    logger.warning(
-                        "Gemini model %s failed after %s attempts",
-                        model, attempt_number,
-                    )
-                    break
-
-    logger.error(
-        "All configured Gemini models failed; last HTTP status=%s",
-        get_gemini_http_status(last_error) if last_error else None,
-    )
-    if last_error:
-        raise last_error
-    raise RuntimeError("No Gemini model is configured.")
+    save_answer = True
+    try:
+        answer = await walk_providers(providers, messages, system_instruction, on_delta, deadline=deadline)
+    except NoProvidersAvailable as error:
+        save_answer = False
+        if error.status == 429:
+            answer = RATE_LIMIT_ANSWER_TEXT
+        elif error.status == 503:
+            answer = UNAVAILABLE_ANSWER_TEXT
+        else:
+            await discard_message(placeholder)
+            raise
+    answer = answer.strip() or EMPTY_ANSWER_TEXT
+    chunks = split_message_text(answer)
+    first_chunk = chunks[0]
+    if state["shown"] != first_chunk or state["edit_uncertain"]:
+        # Respect the live edit throttle for the final edit as well.
+        wait_seconds = TELEGRAM_EDIT_INTERVAL_SECONDS - (time.monotonic() - state["last_edit"])
+        if wait_seconds > 0:
+            await asyncio.sleep(wait_seconds)
+        if not await safe_edit_message(placeholder, first_chunk):
+            if state["shown"] or state["edit_uncertain"]:
+                # Leave the partial answer; never repost over text Telegram may show.
+                return state["shown"] if save_answer and not state["edit_uncertain"] else ""
+            if not await discard_message(placeholder):
+                return ""  # The final edit may have landed. Don't send a duplicate.
+            await message.reply_text(first_chunk)
+    for chunk in chunks[1:]:
+        try:
+            await message.reply_text(chunk)
+        except Exception:
+            logger.warning("Telegram status=continuation_failed")
+            break  # The first chunk is already on screen; don't send a second answer.
+    return answer if save_answer else ""
 
 
 def get_db_connection():
@@ -567,6 +1012,107 @@ def looks_sensitive_memory(text):
     return any(term in lowered for term in terms) or bool(re.search(r"\brace\b", lowered))
 
 
+MEMORY_EXTRACTION_INSTRUCTION = (
+    "أنت مستخرج معلومات دقيق. تستلم رسالة واحدة كتبها المستخدم عن نفسه.\n"
+    "أعد فقط المعلومات الثابتة والمفيدة التي صرّح بها المستخدم عن نفسه: ما يتعلمه، "
+    "اهتماماته، تفضيلاته، أهدافه، مشاريعه، عمله، أو الأدوات التي يستخدمها.\n"
+    "لا تستنتج ولا تخمّن، ولا تحوّل سؤالاً إلى معلومة. تجاهل المعلومات الحساسة "
+    "(الصحة، الديانة، السياسة، المال، كلمات المرور، العناوين).\n"
+    "أعد JSON فقط بهذا الشكل: {\"facts\": [{\"category\": \"...\", \"fact\": \"...\"}]}\n"
+    "الفئة واحدة من: learning, interest, preference, goal, project, work, tools.\n"
+    "إذا لم تجد شيئاً يستحق الحفظ، أعد {\"facts\": []}.\n"
+    "اكتب كل معلومة بلغة الرسالة نفسها وبأقصر صياغة واضحة."
+)
+
+
+# Background extraction tasks, kept referenced so the loop cannot collect them.
+_background_memory_tasks = set()
+
+
+def decode_memory_items(raw_text):
+    """Return the JSON item list, or None if the provider did not return it."""
+    if not isinstance(raw_text, str) or not raw_text.strip():
+        return None
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
+        cleaned = re.sub(r"```\s*$", "", cleaned).strip()
+    payload = None
+    for opener, closer in (("{", "}"), ("[", "]")):
+        start = cleaned.find(opener)
+        end = cleaned.rfind(closer)
+        if start == -1 or end <= start:
+            continue
+        try:
+            payload = json.loads(cleaned[start:end + 1])
+        except (TypeError, ValueError):
+            payload = None
+        if payload is not None:
+            break
+    items = payload.get("facts") if isinstance(payload, dict) else payload
+    return items if isinstance(items, list) else None
+
+
+def parse_memory_json(raw_text):
+    """Turn the extraction model's answer into safe (category, fact) pairs."""
+    facts = []
+    for item in decode_memory_items(raw_text) or []:
+        if not isinstance(item, dict):
+            continue
+        raw_fact = item.get("fact") or item.get("text") or item.get("value")
+        if not isinstance(raw_fact, str):
+            continue
+        fact = re.sub(r"\s+", " ", raw_fact).strip(" .،!؟")
+        if not (2 <= len(fact) <= 200):
+            continue
+        category = str(item.get("category") or "general").strip().casefold()
+        if category not in MEMORY_CATEGORIES:
+            category = "general"
+        facts.append((category, fact))
+        if len(facts) >= MAX_FACTS_PER_MESSAGE:
+            break
+    return facts
+
+
+async def extract_memories_with_model(providers, user_id, text):
+    """Background extraction failure never interrupts a reply."""
+    try:
+        raw_text = await walk_providers(
+            providers, ([], text[:4000], None), MEMORY_EXTRACTION_INSTRUCTION, memory=True,
+        )
+    except NoProvidersAvailable:
+        return []
+
+    saved = []
+    seen_keys = set()
+    for category, fact in parse_memory_json(raw_text):
+        if looks_sensitive_memory(fact):
+            logger.info("Skipped sensitive automatic memory for user %s", user_id)
+            continue
+        memory_key = re.sub(r"[^\w]+", " ", fact.casefold(), flags=re.UNICODE).strip()[:180]
+        if memory_key in seen_keys:
+            continue
+        seen_keys.add(memory_key)
+        try:
+            save_smart_memory(user_id, category, fact)
+            saved.append(fact)
+        except Exception:
+            logger.warning("Memory status=save_failed")
+    if saved:
+        logger.info("Structured memory saved %s facts for user %s", len(saved), user_id)
+    return saved
+
+
+def schedule_memory_extraction(providers, user_id, text):
+    """Run the extraction call in the background so it never delays the reply."""
+    if not providers:
+        return None
+    task = asyncio.create_task(extract_memories_with_model(providers, user_id, text))
+    _background_memory_tasks.add(task)
+    task.add_done_callback(_background_memory_tasks.discard)
+    return task
+
+
 async def handle_memory_consent(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not query:
@@ -606,13 +1152,18 @@ async def maybe_learn_from_message(update, context, text):
     if not user or not is_memory_learning_enabled(user.id):
         return
     candidate = extract_auto_memory(text)
-    if not candidate:
-        return
-    category, fact = candidate
-    if looks_sensitive_memory(fact):
-        logger.info("Skipped sensitive automatic memory for user %s", user.id)
-        return
-    save_smart_memory(user.id, category, fact)
+    if candidate:
+        category, fact = candidate
+        if looks_sensitive_memory(fact):
+            logger.info("Skipped sensitive automatic memory for user %s", user.id)
+        else:
+            save_smart_memory(user.id, category, fact)
+    # A second, structured call can catch several facts, but it is only worth it
+    # on messages long enough to plausibly contain something to remember.
+    if len(text.strip()) >= MEMORY_EXTRACTION_MIN_CHARS:
+        schedule_memory_extraction(
+            context.application.bot_data.get("providers", []), user.id, text
+        )
 
 
 def get_language_style(user_id):
@@ -813,12 +1364,35 @@ async def forget_fact(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
-async def send_long_reply(message, answer):
-    for index in range(0, len(answer), 4000):
-        await message.reply_text(answer[index:index + 4000])
+def build_conversation_turns(history, prompt, media_items=None):
+    """Build the alternating user/model step list sent as the request input.
+
+    The interaction API takes a list of steps, so earlier messages go in as real
+    turns (user_input / model_output) instead of text pasted into the system
+    instruction. Consecutive rows with the same role are merged so the list always
+    alternates, and the new message with its media parts comes last.
+    """
+    turns = []
+
+    def add_turn(step_type, parts):
+        if turns and turns[-1]["type"] == step_type:
+            turns[-1]["content"].extend(parts)
+        else:
+            turns.append({"type": step_type, "content": parts})
+
+    for role, text in history:
+        add_turn(
+            "user_input" if role == "user" else "model_output",
+            [{"type": "text", "text": text}],
+        )
+    final_parts = [{"type": "text", "text": prompt}]
+    if media_items:
+        final_parts.extend(media_items)
+    add_turn("user_input", final_parts)
+    return turns
 
 
-async def ask_gemini(update, context, prompt, media_items=None):
+async def ask_providers(update, context, prompt, media_items=None, *, deadline=None):
     chat_id = update.effective_chat.id
     user = update.effective_user
     user_id = user.id
@@ -838,59 +1412,24 @@ async def ask_gemini(update, context, prompt, media_items=None):
         try:
             await maybe_learn_from_message(update, context, prompt)
         except Exception:
-            logger.exception("Automatic memory extraction failed; continuing without blocking the reply")
+            logger.warning("Memory status=automatic_extraction_failed")
 
     history = get_conversation_history(chat_id, user_id)
     system_instruction = build_system_instruction(user_id, chat_id)
 
-    # Use PostgreSQL as the durable source of conversation context. This avoids
-    # depending on Gemini's time-limited server-side interaction retention.
-    if history:
-        transcript = "\n".join(
-            ("المستخدم: " if role == "user" else "المساعد: ") + text
-            for role, text in history
-        )
-        system_instruction += (
-            "\n\nسياق آخر الرسائل في هذه المحادثة مع هذا المستخدم فقط:\n" + transcript
-        )
-
     save_conversation_message(chat_id, user_id, "user", prompt)
     save_message(chat_id, "user", prompt)
-    client = context.application.bot_data["gemini_client"]
-    request_input = [{"type": "text", "text": prompt}]
-    if media_items:
-        request_input.extend(media_items)
-    request = {
-        "model": GEMINI_MODEL,
-        "input": request_input if media_items else prompt,
-        "system_instruction": system_instruction,
-    }
-    try:
-        response = await create_interaction_with_fallback(client, request)
-    except Exception as error:
-        if is_rate_limit_error(error):
-            logger.warning("Gemini rate limit persisted on primary and fallback models")
-            await message.reply_text(
-                "وصلنا مؤقتاً لحدّ الطلبات المتاح في نماذج Gemini المجانية. "
-                "جرّب بعد شوي؛ ما في داعي تعيد إرسال الملف إذا كنت أرسلته."
-            )
-            return
-        if is_service_unavailable_error(error):
-            logger.warning("Gemini primary and fallback models are temporarily unavailable")
-            await message.reply_text(
-                "خدمة Gemini عليها ضغط حالياً، وحتى النموذج الاحتياطي لم يستجب. "
-                "جرّب بعد دقيقة أو دقيقتين."
-            )
-            return
-        raise
-
-    answer = (response.output_text or "").strip()
-    if not answer:
-        answer = "ما قدرت أطلع إجابة هالمرة. جرّب مرة تانية."
-    save_conversation_message(chat_id, user_id, "assistant", answer)
-    save_message(chat_id, "assistant", answer)
-    await send_long_reply(message, answer)
-
+    providers = context.application.bot_data["providers"]
+    answer = await stream_reply_to_telegram(
+        message, providers, (history, prompt, media_items), system_instruction, deadline=deadline,
+    )
+    if answer:
+        try:
+            save_conversation_message(chat_id, user_id, "assistant", answer)
+            save_message(chat_id, "assistant", answer)
+        except Exception:
+            # The answer is already on screen. Don't follow it with a second reply.
+            logger.warning("Conversation status=save_failed")
 
 async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.message.text or not update.effective_chat or not update.effective_user:
@@ -900,9 +1439,9 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
         return
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
     try:
-        await ask_gemini(update, context, text)
+        await ask_providers(update, context, text)
     except Exception:
-        logger.exception("Failed to generate or store a Gemini response")
+        logger.warning("Reply status=text_failed")
         await update.message.reply_text(
             "صار خطأ أثناء التواصل مع Gemini أو قاعدة البيانات. "
             "تأكد من إعدادات الخدمة وحاول مرة تانية."
@@ -926,9 +1465,9 @@ async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYP
             "data": base64.b64encode(image_bytes).decode("ascii"),
             "mime_type": "image/jpeg",
         }]
-        await ask_gemini(update, context, caption, media)
+        await ask_providers(update, context, caption, media)
     except Exception:
-        logger.exception("Failed to analyze Telegram photo")
+        logger.warning("Reply status=photo_failed")
         await update.message.reply_text("ما قدرت أحلل الصورة حالياً. جرّب صورة ثانية أو أعد المحاولة.")
 
 
@@ -950,14 +1489,36 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         filename = document.file_name or "uploaded_file"
         prompt = update.message.caption or f"حلّل الملف المرفق باسم {filename}، ولخّص محتواه وأجب عن الأسئلة المهمة."
         if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
-            client = context.application.bot_data["gemini_client"]
+            provider = next((p for p in context.application.bot_data["providers"] if p.name == "gemini"), None)
+            if provider is None:
+                raise NoProvidersAvailable("not_configured")
+            if provider.cool_until > time.monotonic():
+                await message.reply_text(
+                    RATE_LIMIT_ANSWER_TEXT if provider.cool_status == 429 else UNAVAILABLE_ANSWER_TEXT
+                )
+                return
+            started = time.monotonic()
+            deadline = started + REPLY_TIMEOUT_SECONDS
             # An open NamedTemporaryFile cannot be reopened on Windows.
             with tempfile.TemporaryDirectory() as temp_dir:
                 temp_path = Path(temp_dir) / "upload.pdf"
                 temp_path.write_bytes(file_bytes)
-                uploaded = await asyncio.to_thread(client.files.upload, file=str(temp_path))
+                try:
+                    uploaded = await asyncio.wait_for(
+                        provider.client.aio.files.upload(file=str(temp_path)),
+                        timeout=REPLY_TIMEOUT_SECONDS / 2,
+                    )
+                except Exception as error:
+                    status = provider_error_status(error)
+                    provider.record_failure(status)
+                    logger.warning("Provider %s status=%s latency_ms=%d", provider.name, status, (time.monotonic() - started) * 1000)
+                    combined = combined_provider_status([status])
+                    if combined in (429, 503):
+                        await message.reply_text(RATE_LIMIT_ANSWER_TEXT if combined == 429 else UNAVAILABLE_ANSWER_TEXT)
+                        return
+                    raise NoProvidersAvailable(combined) from None
             media = [{"type": "document", "uri": uploaded.uri, "mime_type": uploaded.mime_type or "application/pdf"}]
-            await ask_gemini(update, context, prompt, media)
+            await ask_providers(update, context, prompt, media, deadline=deadline)
             return
         text_extensions = (".txt", ".md", ".csv", ".json", ".log")
         if filename.lower().endswith(text_extensions) or mime_type.startswith("text/") or mime_type == "application/json":
@@ -965,14 +1526,14 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
                 await update.message.reply_text("الملف النصي أكبر من الحد المسموح (1 ميغابايت).")
                 return
             extracted = file_bytes.decode("utf-8-sig", errors="replace")
-            await ask_gemini(update, context, f"{prompt}\n\nمحتوى الملف {filename}:\n{extracted}")
+            await ask_providers(update, context, f"{prompt}\n\nمحتوى الملف {filename}:\n{extracted}")
             return
         await update.message.reply_text(
             "حالياً أستطيع تحليل الصور وملفات PDF والملفات النصية (TXT وMD وCSV وJSON وLOG). "
             "حوّل المستندات الأخرى إلى PDF ثم أرسلها."
         )
     except Exception:
-        logger.exception("Failed to analyze Telegram document")
+        logger.warning("Reply status=document_failed")
         await update.message.reply_text("ما قدرت أقرأ الملف حالياً. تأكد من نوعه وحجمه ثم جرّب مرة ثانية.")
 
 
@@ -990,27 +1551,21 @@ async def log_incoming_update(update: Update, context: ContextTypes.DEFAULT_TYPE
 
 
 def main():
-    if not TELEGRAM_BOT_TOKEN or not GEMINI_API_KEY:
-        raise RuntimeError(
-            "Set TELEGRAM_BOT_TOKEN and GEMINI_API_KEY in environment or .env."
-        )
+    if not TELEGRAM_BOT_TOKEN:
+        raise RuntimeError("Set TELEGRAM_BOT_TOKEN in environment or .env.")
     if not DATABASE_URL:
         raise RuntimeError("Set DATABASE_URL to your PostgreSQL connection string.")
 
     render_external_url = os.getenv("RENDER_EXTERNAL_URL")
     port = int(os.getenv("PORT", "10000"))
 
+    providers = build_provider_plan()
+    logger.info("Provider order: %s", ", ".join(provider.name for provider in providers) or "none")
+    if not any(provider.name != "gemini" or resolve_model_plan() for provider in providers):
+        raise RuntimeError("Configure at least one reply provider in environment or .env.")
     init_database()
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
-    # Keep SDK-level retries short so our explicit primary/fallback logic can run.
-    gemini_http_options = types.HttpOptions(
-        timeout=30000,
-        retry_options=types.HttpRetryOptions(attempts=1),
-    )
-    app.bot_data["gemini_client"] = genai.Client(
-        api_key=GEMINI_API_KEY,
-        http_options=gemini_http_options,
-    )
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_shutdown(close_providers).build()
+    app.bot_data["providers"] = providers
     # Group -1 logs every incoming Telegram update before normal handlers run.
     app.add_handler(TypeHandler(Update, log_incoming_update), group=-1)
     app.add_handler(CommandHandler("start", start))
