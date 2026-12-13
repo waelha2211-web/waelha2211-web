@@ -389,18 +389,34 @@ async def create_gemini_interaction(client, **request):
     return await asyncio.to_thread(client.interactions.create, **request)
 
 
+def gemini_generation_config():
+    level = os.getenv("GEMINI_THINKING_LEVEL", "MINIMAL").strip().upper()
+    if level in ("", "OFF", "NONE"):
+        return {"thinking_config": {"thinking_budget": 0}}
+    return {"thinking_config": {"thinking_level": level}}
+
+
 async def gemini_fragments(provider, model, messages, system_instruction):
     request = {
         "model": model,
         "input": build_conversation_turns(*budgeted_messages(provider.name, messages)),
         "system_instruction": instruction_for(provider.name, system_instruction),
+        "generation_config": gemini_generation_config(),
     }
     client = provider.client
     can_stream = callable(getattr(getattr(getattr(client, "aio", None), "interactions", None), "create", None))
     if can_stream and not provider.stream_disabled:
         emitted = False
         try:
-            stream = await create_gemini_interaction(client, stream=True, **request)
+            try:
+                stream = await create_gemini_interaction(client, stream=True, **request)
+            except Exception as error:
+                if "thinking" in str(error).lower() or "generation_config" in str(error).lower():
+                    logger.warning("Gemini rejected thinking config; retrying without it")
+                    request.pop("generation_config", None)
+                    stream = await create_gemini_interaction(client, stream=True, **request)
+                else:
+                    raise
             if not hasattr(stream, "__aiter__"):
                 # The SDK may honor the request but return a normal response.
                 check_gemini_result(stream)
@@ -2003,6 +2019,38 @@ async def log_incoming_update(update: Update, context: ContextTypes.DEFAULT_TYPE
     )
 
 
+async def diagnose_providers(app):
+    await asyncio.sleep(3)
+    for provider in app.bot_data.get("providers", []):
+        models = provider_models(provider)
+        if not models:
+            continue
+        model = models[0]
+        started = time.monotonic()
+        try:
+            if provider.name == "gemini":
+                response = await create_gemini_interaction(
+                    provider.client, model=model,
+                    input=[{"type": "user_input", "content": [{"type": "text", "text": "قل: تمام"}]}],
+                    generation_config=gemini_generation_config(), stream=False)
+                check_gemini_result(response)
+                text = extract_response_text(response)
+            else:
+                response = await provider.client.chat.completions.create(
+                    model=model, messages=[{"role": "user", "content": "قل: تمام"}])
+                text = (response.choices[0].message.content or "") if response.choices else ""
+            logger.info("DIAG %s model=%s status=ok latency_ms=%d text=%r",
+                        provider.name, model, (time.monotonic() - started) * 1000, (text or "")[:40])
+        except Exception as error:
+            logger.warning("DIAG %s model=%s status=%s latency_ms=%d error=%s",
+                           provider.name, model, provider_error_status(error),
+                           (time.monotonic() - started) * 1000, type(error).__name__)
+
+
+async def start_diagnostics(app):
+    asyncio.create_task(diagnose_providers(app))
+
+
 def main():
     if not TELEGRAM_BOT_TOKEN:
         raise RuntimeError("Set TELEGRAM_BOT_TOKEN in environment or .env.")
@@ -2023,7 +2071,7 @@ def main():
     if not any(provider.name != "gemini" or resolve_model_plan() for provider in providers):
         raise RuntimeError("Configure at least one reply provider in environment or .env.")
     init_database()
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_shutdown(close_providers).build()
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_shutdown(close_providers).post_init(start_diagnostics).build()
     app.bot_data["providers"] = providers
     # Group -1 logs every incoming Telegram update before normal handlers run.
     app.add_handler(TypeHandler(Update, log_incoming_update), group=-1)
