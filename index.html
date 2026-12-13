@@ -1,3 +1,272 @@
-<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#07111f"><title>وائل | مطور ويب من دمشق</title><style>
-:root{color-scheme:dark;--bg:#07111f;--panel:#101d30;--line:#ffffff1c;--text:#f3f7fc;--muted:#a8b8cb;--cyan:#67d4e8;--green:#87e0b5;--rose:#ff8c9d;--shadow:0 20px 60px #0005}*{box-sizing:border-box}body{margin:0;min-height:100vh;background:radial-gradient(ellipse at 15% 0%,#277c9730,transparent 30rem),var(--bg);color:var(--text);font-family:Tahoma,"Noto Sans Arabic",Arial,sans-serif;line-height:1.75}.shell{width:min(1060px,calc(100% - 32px));margin:auto}.header{display:flex;justify-content:space-between;align-items:center;gap:18px;padding:22px 0 17px;border-bottom:1px solid var(--line)}.brand{display:flex;align-items:center;gap:10px;text-decoration:none;font-weight:800}.brand b{width:42px;height:42px;display:grid;place-items:center;border-radius:14px;background:linear-gradient(135deg,#9be9f3,#4ab4cb);color:#09202b;font-size:20px}.brand small{display:block;color:var(--muted);font-size:11px;font-weight:500}.nav{display:flex;flex-wrap:wrap;gap:7px}.nav a{padding:8px 14px;border-radius:13px;color:var(--muted);text-decoration:none;font-weight:700;font-size:14px}.nav a:hover,.nav a[aria-current=page]{background:#67d4e81e;color:var(--cyan)}a:focus-visible,button:focus-visible{outline:3px solid #b5f4ff;outline-offset:3px}.main{padding:32px 0 28px}.panel{background:linear-gradient(150deg,#14253af5,#0d1b2cf7);border:1px solid var(--line);border-radius:23px;box-shadow:var(--shadow)}h1{font-size:clamp(30px,5vw,46px);line-height:1.25;margin:9px 0 12px}h2{font-size:22px;margin:0 0 8px}h3{font-size:17px;margin:0 0 6px}.eyebrow{color:var(--cyan);font-size:13px;font-weight:800}.eyebrow:before{content:"• ";color:var(--green)}.button{display:inline-flex;align-items:center;justify-content:center;min-height:47px;padding:10px 17px;border:1px solid var(--line);border-radius:14px;text-decoration:none;font:inherit;font-weight:800;cursor:pointer}.primary{background:linear-gradient(135deg,#8de7f2,#4ebbd1);color:#06202a;border:0}.secondary{background:#ffffff08;color:var(--text)}.button:hover{filter:brightness(1.08);transform:translateY(-1px)}.footer{text-align:center;padding:20px 0 27px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}.homehero{display:grid;grid-template-columns:1.4fr .8fr;gap:17px}.intro{padding:clamp(22px,5vw,40px);display:flex;flex-direction:column;justify-content:center}.lead{margin:0;color:var(--muted);font-size:17px}.actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:22px}.profile{padding:25px;display:grid;place-items:center;text-align:center}.avatar{width:142px;height:142px;padding:5px;border-radius:50%;background:linear-gradient(135deg,#9aeaf2,#536fe5,#99e9b8)}.avatar img{width:100%;height:100%;object-fit:cover;border-radius:50%;border:4px solid #102136;background:#15263a}.profile p{margin:11px 0 0}.profile .muted{margin:0;color:var(--muted);font-size:13px}.section{margin-top:30px}.sectionhead{display:flex;justify-content:space-between;align-items:end;margin-bottom:14px}.skills{padding:20px}.skilllist,.socials{display:flex;flex-wrap:wrap;gap:9px;margin-top:13px}.skill{padding:6px 13px;border:1px solid #67d4e83c;border-radius:999px;background:#67d4e812;font-size:13px}.projects{display:grid;grid-template-columns:repeat(2,1fr);gap:13px}.project{padding:20px;min-height:165px;text-decoration:none;transition:transform .16s,border-color .16s}.project:hover{transform:translateY(-2px);border-color:#67d4e866}.icon{font-size:22px}.project p{color:var(--muted);margin:7px 0}.project strong{display:block;margin-top:10px;color:var(--cyan);font-size:13px}.socials{justify-content:center}.socials a{padding:8px 13px;border:1px solid var(--line);border-radius:12px;text-decoration:none;font-size:13px;font-weight:700}.pageintro{text-align:center;margin:0 auto 22px}.pageintro p{color:var(--muted);margin:0}.game,.calculator{width:min(100%,570px);margin:auto;padding:clamp(17px,4vw,28px)}.scores{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:16px}.score{text-align:center;padding:10px 5px;border:1px solid var(--line);border-radius:14px;background:#0002}.score span{display:block;color:var(--muted);font-size:12px}.score b{font-size:24px}.sx b{color:var(--cyan)}.so b{color:var(--rose)}.sd b{color:var(--green)}.status{min-height:46px;display:grid;place-items:center;padding:8px;margin:0 0 15px;border-radius:13px;background:#67d4e812;text-align:center;font-weight:800}.board{width:min(100%,360px);display:grid;grid-template-columns:repeat(3,1fr);gap:9px;margin:0 auto 20px}.cell{aspect-ratio:1;border:1px solid var(--line);border-radius:16px;background:#1a2c43;color:var(--text);font:800 clamp(44px,11vw,68px) Arial,sans-serif;cursor:pointer}.cell:hover:not(:disabled){background:#243c59}.cell.x{color:var(--cyan)}.cell.o{color:var(--rose)}.cell.winner{background:#2a6b5a77;border-color:#87e0b588}.cell:disabled{cursor:default}.gameactions{display:flex;flex-wrap:wrap;justify-content:center;gap:9px}.hint,.calchint{margin:12px 0 0;color:var(--muted);font-size:12px;text-align:center}.screen{min-height:86px;display:flex;align-items:end;justify-content:flex-end;margin-bottom:14px;padding:16px;overflow-wrap:anywhere;border:1px solid #67d4e833;border-radius:16px;background:#081421;font:700 clamp(29px,8vw,40px) Arial,sans-serif;direction:ltr;text-align:left;unicode-bidi:plaintext}.screen[data-empty=true]{color:#71849a}.keys{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}.key{min-height:56px;border:1px solid #bed3e817;border-radius:13px;background:#1b2b40;color:var(--text);font:800 20px Arial,sans-serif;cursor:pointer}.key:hover{filter:brightness(1.16)}.utility{background:#26394f}.clear{background:#ff6e852b;color:#ff9bac}.op{background:#67d4e829;color:var(--cyan)}.equals{grid-column:span 2;background:linear-gradient(135deg,#85e0b2,#51bd9b);color:#06251c}@media(max-width:720px){.header{align-items:flex-start;flex-direction:column}.homehero{grid-template-columns:1fr}.profile{grid-row:1}.sectionhead{align-items:flex-start;flex-direction:column;gap:4px}}@media(max-width:480px){.shell{width:calc(100% - 24px)}.nav a{padding:7px 10px;font-size:12px}.projects{grid-template-columns:1fr}.project{min-height:145px}.scores{gap:5px}.score span{font-size:11px}.score b{font-size:21px}.board{gap:7px}.key{min-height:52px}}@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;transition:none!important}}
-</style></head><body><div class="shell"><header class="header"><a class="brand" href="index.html" aria-label="وائل، الصفحة الرئيسية"><b aria-hidden="true">و</b><span>وائل<small>مطور ويب من دمشق</small></span></a><nav class="nav" aria-label="التنقل الرئيسي"><a href="index.html" aria-current="page">الرئيسية</a><a href="game.html">لعبة X-O</a><a href="block_blast.html">بلوك بلاست</a><a href="calculator.html">الآلة الحاسبة</a></nav></header><main class="main"><section class="homehero"><div class="panel intro"><span class="eyebrow">مطور ويب | من دمشق، سوريا</span><h1>وائل 👋</h1><p class="lead">بتعلم تطوير الويب وبحب أبني مواقع حلوة وسريعة</p><div class="actions"><a class="button primary" href="game.html">جرّب لعبة X-O ←</a><a class="button secondary" href="block_blast.html">جرّب بلوك بلاست</a><a class="button secondary" href="calculator.html">افتح الآلة الحاسبة</a></div></div><aside class="panel profile"><div class="avatar"><img src="profile.jpg" alt="وائل" width="142" height="142"></div><p><b>مطور ويب</b></p><p class="muted">من دمشق، سوريا</p></aside></section><section class="panel skills section"><span class="eyebrow">عم بتعلم وطور مهاراتي</span><h2>مهاراتي 🛠️</h2><div class="skilllist"><span class="skill">HTML</span><span class="skill">CSS</span><span class="skill">JavaScript</span><span class="skill">GitHub</span></div></section><section class="section"><div class="sectionhead"><div><span class="eyebrow">أشياء بنيتها</span><h2>مشاريعي 🚀</h2></div></div><div class="projects"><div class="panel project"><span class="icon">👋</span><h3>موقعي الشخصي</h3><p>هاد الموقع يلي عم تشوفو هلا</p><strong>أنت هون</strong></div><a class="panel project" href="game.html"><span class="icon">🎮</span><h3>لعبة X-O</h3><p>العبها هلا مع رفيقك</p><strong>ابدأ اللعب ←</strong></a><a class="panel project" href="block_blast.html"><span class="icon">🧩</span><h3>بلوك بلاست</h3><p>رتّب القطع واملأ الخطوط</p><strong>العب هلق ←</strong></a><a class="panel project" href="calculator.html"><span class="icon">🧮</span><h3>آلة حاسبة</h3><p>جربها هلا</p><strong>افتح الآلة الحاسبة ←</strong></a></div></section><section class="section"><div class="sectionhead"><div><span class="eyebrow">تواصل معي</span><h2>روابطي</h2></div></div><div class="socials"><a href="https://www.facebook.com/asdwael">فيسبوك</a><a href="https://www.instagram.com/asdwaelh">انستغرام</a><a href="https://wa.me/963985150333">واتساب</a><a href="https://t.me/waelha2211">تليجرام</a><a href="https://github.com/waelha2211-web">GitHub</a></div></section></main><footer class="footer">Made with ❤️ by Wael in Damascus</footer></div></body></html>
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>وائل | مطوّر ويب من دمشق</title>
+  <meta name="description" content="الموقع الشخصي لوائل من دمشق: رحلة تعلّم تطوير الويب ومشاريع تفاعلية تشمل لعبة X-O وبلوك بلاست وآلة حاسبة.">
+  <meta name="theme-color" content="#06101f">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="ar_SY">
+  <meta property="og:title" content="وائل | مطوّر ويب من دمشق">
+  <meta property="og:description" content="الموقع الشخصي لوائل من دمشق: رحلة تعلّم تطوير الويب ومشاريع تفاعلية تشمل لعبة X-O وبلوك بلاست وآلة حاسبة.">
+  <meta property="og:image" content="profile.jpg">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="وائل | مطوّر ويب من دمشق">
+  <meta name="twitter:description" content="الموقع الشخصي لوائل من دمشق: رحلة تعلّم تطوير الويب ومشاريع تفاعلية تشمل لعبة X-O وبلوك بلاست وآلة حاسبة.">
+  <meta name="twitter:image" content="profile.jpg">
+  <link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="assets/site.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">تخطَّ إلى المحتوى</a>
+  <div class="shell">
+    <header class="header">
+      <a class="brand" href="index.html" aria-label="وائل، الصفحة الرئيسية">
+        <span class="brand-mark" aria-hidden="true">و</span>
+        <span class="brand-text">وائل<small>مطوّر ويب من دمشق</small></span>
+      </a>
+      <nav class="nav" aria-label="التنقّل الرئيسي">
+          <a href="index.html" aria-current="page">الرئيسية</a>
+          <a href="game.html">لعبة X-O</a>
+          <a href="block_blast.html">بلوك بلاست</a>
+          <a href="calculator.html">الآلة الحاسبة</a>
+      </nav>
+    </header>
+    <main class="main" id="main" tabindex="-1">
+      <section class="hero" aria-labelledby="home-title">
+        <div class="panel hero-copy">
+          <span class="eyebrow">أهلاً بك في مساحتي على الويب</span>
+          <h1 id="home-title">أنا <span>وائل</span> 👋</h1>
+          <p class="role">مطوّر ويب من دمشق، سوريا</p>
+          <p class="lead">أتعلّم تطوير الويب خطوة بخطوة، وأحوّل ما أتعلّمه إلى مواقع وألعاب وأدوات تفاعلية يمكن تجربتها مباشرة.</p>
+          <div class="hero-actions">
+            <a class="button primary" href="#projects">شاهد مشاريعي</a>
+            <a class="button gold" href="#journey">رحلة تعلّمي</a>
+            <a class="button secondary" href="#contact">تواصل معي</a>
+          </div>
+          <ul class="hero-points" aria-label="ملخص سريع">
+            <li>واجهات عربية متجاوبة</li>
+            <li>ألعاب وأدوات بـJavaScript</li>
+            <li>نشر وتطوير عبر GitHub</li>
+          </ul>
+        </div>
+
+        <aside class="panel profile-card" aria-label="بطاقة وائل الشخصية">
+          <div class="avatar"><img src="profile.jpg" alt="صورة وائل الشخصية" width="168" height="168"></div>
+          <h2>وائل</h2>
+          <p>مطوّر ويب يتعلّم ويبني من دمشق</p>
+          <ul class="chip-list" aria-label="اهتمامات وائل">
+            <li class="chip">HTML</li>
+            <li class="chip">CSS</li>
+            <li class="chip">JavaScript</li>
+            <li class="chip">GitHub</li>
+          </ul>
+        </aside>
+      </section>
+
+      <section class="section" id="about" aria-labelledby="about-title">
+        <div class="about-grid">
+          <article class="panel about-card">
+            <span class="eyebrow">عنّي</span>
+            <h2 id="about-title">أتعلّم بالبناء، لا بالمشاهدة فقط</h2>
+            <p>بدأت من أساسيات صفحات الويب، ثم صرت أضيف التفاعل والحركة وأجرّب أفكاراً صغيرة تتحول إلى مشاريع كاملة. كل مشروع هنا علّمني شيئاً جديداً: ترتيب الواجهة، التفكير في تجربة المستخدم، حلّ المشكلات، أو نشر العمل ومشاركته.</p>
+            <p>هذا الموقع نفسه جزء من الرحلة؛ أطوّره كلما تعلّمت أكثر، وأتركه شاهداً على تقدّمي بدل أن يكون مجرد صفحة تعريف.</p>
+          </article>
+
+          <article class="panel next-card">
+            <span class="eyebrow">خطوتي الجاية</span>
+            <h2>مشاريع أكبر، وكود أنظف</h2>
+            <p>أركّز في المرحلة القادمة على تحويل التجارب الصغيرة إلى مشاريع أكثر اكتمالاً، مع اهتمام أكبر بالتفاصيل.</p>
+            <ul>
+              <li>بناء مشاريع تفاعلية أكبر</li>
+              <li>تنظيم الكود وفصل التصميم عن المنطق</li>
+              <li>تحسين تجربة الاستخدام وإمكانية الوصول</li>
+            </ul>
+          </article>
+        </div>
+      </section>
+
+      <section class="section" id="journey" aria-labelledby="journey-title">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">رحلة التعلّم</span>
+            <h2 id="journey-title">من أول صفحة إلى مشاريع تفاعلية</h2>
+          </div>
+          <p>محطات عملية مررت بها أثناء بناء هذا الموقع ومشاريعه، وكل محطة فتحت باباً لما بعدها.</p>
+        </div>
+        <ol class="journey">
+          <li>
+            <h3>أساسيات البناء</h3>
+            <p>تعلّمت بناء هيكل الصفحات بـHTML وتنسيقها بـCSS، مع اهتمام بالعربية واتجاه RTL والتجاوب مع الشاشات.</p>
+          </li>
+          <li>
+            <h3>إضافة التفاعل</h3>
+            <p>انتقلت إلى JavaScript لصنع أزرار وحسابات وحالات تتغير بحسب ما يفعله المستخدم.</p>
+          </li>
+          <li>
+            <h3>ألعاب وأدوات</h3>
+            <p>طبّقت المنطق والشروط والأحداث في لعبة X-O وBlock Blast وآلة حاسبة تعمل بلوحة المفاتيح أيضاً.</p>
+          </li>
+          <li>
+            <h3>النشر والتطوير</h3>
+            <p>أستخدم GitHub لحفظ الكود ومراجعة التغييرات ونشر الموقع عبر GitHub Pages وتطويره باستمرار.</p>
+          </li>
+        </ol>
+      </section>
+
+      <section class="section" id="skills" aria-labelledby="skills-title">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">مهاراتي</span>
+            <h2 id="skills-title">أدوات أستخدمها في مشاريعي</h2>
+          </div>
+          <p>لا أعرض المهارات كأسماء فقط؛ كل واحدة منها مرتبطة بشيء بنيته ويمكنك تجربته هنا.</p>
+        </div>
+        <div class="skills-grid">
+          <article class="skill-card">
+            <p class="skill-name">HTML</p>
+            <p>هيكل واضح للصفحات والمحتوى، مع عناوين وروابط وأزرار مفهومة للمستخدم وقارئات الشاشة.</p>
+          </article>
+          <article class="skill-card">
+            <p class="skill-name">CSS</p>
+            <p>ألوان ومساحات وتخطيطات متجاوبة تجعل الموقع مريحاً على الهاتف وسطح المكتب.</p>
+          </article>
+          <article class="skill-card">
+            <p class="skill-name">JavaScript</p>
+            <p>منطق الألعاب والحسابات والاستجابة للمس ولوحة المفاتيح وحفظ أفضل النتائج.</p>
+          </article>
+          <article class="skill-card">
+            <p class="skill-name">GitHub</p>
+            <p>حفظ نسخ الكود، مراجعة التعديلات، فتح Pull Requests، ونشر الموقع للعالم.</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="section" id="projects" aria-labelledby="projects-title">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">مشاريعي</span>
+            <h2 id="projects-title">أشياء بنيتها وتعلّمت منها</h2>
+          </div>
+          <p>كل مشروع تجربة مختلفة؛ جرّبه بنفسك، واقرأ ما تعلّمته منه وما أريد تحسينه لاحقاً.</p>
+        </div>
+
+        <div class="projects-grid">
+          <article class="panel project-card">
+            <div class="project-preview" aria-hidden="true">
+              <div class="preview-window"><div class="preview-lines"><i></i><i></i><i></i></div></div>
+            </div>
+            <div class="project-body">
+              <span class="project-kicker">هوية رقمية · موقع شخصي</span>
+              <h3>موقعي الشخصي</h3>
+              <p>مساحتي لعرض رحلة تعلّمي ومشاريعي وروابطي، بهوية «دمشقي ليلي» وتصميم عربي متجاوب.</p>
+              <ul class="project-story">
+                <li><b>تعلّمت:</b> تنظيم المحتوى وبناء نظام تصميم مشترك.</li>
+                <li><b>أحسّن لاحقاً:</b> إضافة مشاريع وصفحات تعلّم جديدة.</li>
+              </ul>
+              <div class="project-footer">
+                <ul class="chip-list" aria-label="تقنيات الموقع الشخصي"><li class="chip">HTML</li><li class="chip">CSS</li><li class="chip">GitHub Pages</li></ul>
+                <span class="project-current">أنت هنا الآن</span>
+              </div>
+            </div>
+          </article>
+
+          <article class="panel project-card">
+            <div class="project-preview" aria-hidden="true">
+              <div class="preview-xo"><i>X</i><i class="o">O</i><i></i><i></i><i>X</i><i></i><i class="o">O</i><i></i><i>X</i></div>
+            </div>
+            <div class="project-body">
+              <span class="project-kicker">لعبة للاعبين · منطق وتفاعل</span>
+              <h3>لعبة X-O</h3>
+              <p>لعبة كلاسيكية سريعة للعب مع صديق على الجهاز نفسه، مع تتبّع نتيجة X وO والتعادل.</p>
+              <ul class="project-story">
+                <li><b>تعلّمت:</b> فحص خطوط الفوز وإدارة دور كل لاعب.</li>
+                <li><b>أحسّن لاحقاً:</b> إضافة وضع لعب ضد الكمبيوتر.</li>
+              </ul>
+              <div class="project-footer">
+                <ul class="chip-list" aria-label="تقنيات لعبة إكس أو"><li class="chip">HTML</li><li class="chip">CSS</li><li class="chip">JavaScript</li></ul>
+                <a class="project-link" href="game.html">ابدأ اللعب ←</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="panel project-card">
+            <div class="project-preview" aria-hidden="true">
+              <div class="preview-blocks"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+            </div>
+            <div class="project-body">
+              <span class="project-kicker">لعبة ألغاز · سحب ولمس</span>
+              <h3>بلوك بلاست</h3>
+              <p>رتّب القطع على شبكة 8×8، املأ الصفوف والأعمدة لمسحها، وحاول تجاوز أفضل نتيجة لديك.</p>
+              <ul class="project-story">
+                <li><b>تعلّمت:</b> إدارة شبكة لعب والسحب واللمس ولوحة المفاتيح.</li>
+                <li><b>أحسّن لاحقاً:</b> مؤثرات ومستويات تحدٍّ إضافية.</li>
+              </ul>
+              <div class="project-footer">
+                <ul class="chip-list" aria-label="تقنيات بلوك بلاست"><li class="chip">JavaScript</li><li class="chip">Touch</li><li class="chip">Accessibility</li></ul>
+                <a class="project-link" href="block_blast.html">العب الآن ←</a>
+              </div>
+            </div>
+          </article>
+
+          <article class="panel project-card">
+            <div class="project-preview" aria-hidden="true">
+              <div class="preview-calc"><b>128 × 4</b><span><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div>
+            </div>
+            <div class="project-body">
+              <span class="project-kicker">أداة عملية · حسابات</span>
+              <h3>آلة حاسبة</h3>
+              <p>آلة حاسبة سريعة تدعم العمليات الأساسية والنسبة المئوية والأعداد العشرية ولوحة المفاتيح.</p>
+              <ul class="project-story">
+                <li><b>تعلّمت:</b> تحليل العمليات الحسابية دون استخدام eval.</li>
+                <li><b>أحسّن لاحقاً:</b> سجلّ للعمليات السابقة.</li>
+              </ul>
+              <div class="project-footer">
+                <ul class="chip-list" aria-label="تقنيات الآلة الحاسبة"><li class="chip">HTML</li><li class="chip">CSS</li><li class="chip">JavaScript</li></ul>
+                <a class="project-link" href="calculator.html">افتح الحاسبة ←</a>
+              </div>
+            </div>
+          </article>
+        </div>
+      </section>
+
+      <section class="section" id="contact" aria-labelledby="contact-title">
+        <div class="panel contact-card">
+          <div>
+            <span class="eyebrow">تواصل معي</span>
+            <h2 id="contact-title">يسعدني أن أسمع منك</h2>
+            <p>إذا جرّبت أحد مشاريعي، أو عندك فكرة أو ملاحظة تساعدني أطوّرها، اختر الطريقة الأنسب للتواصل.</p>
+          </div>
+          <div class="socials" aria-label="روابط التواصل الاجتماعي">
+            <a class="social-link" href="https://www.facebook.com/asdwael" target="_blank" rel="noopener noreferrer" aria-label="فيسبوك (يفتح في نافذة جديدة)">
+              <span class="social-mark" aria-hidden="true">f</span>
+              <span>فيسبوك<small>تابعني على فيسبوك</small></span>
+            </a>
+            <a class="social-link" href="https://www.instagram.com/asdwaelh" target="_blank" rel="noopener noreferrer" aria-label="انستغرام (يفتح في نافذة جديدة)">
+              <span class="social-mark" aria-hidden="true">◎</span>
+              <span>انستغرام<small>صور ويوميات</small></span>
+            </a>
+            <a class="social-link" href="https://wa.me/963985150333" target="_blank" rel="noopener noreferrer" aria-label="واتساب (يفتح في نافذة جديدة)">
+              <span class="social-mark" aria-hidden="true">✆</span>
+              <span>واتساب<small>رسالة مباشرة</small></span>
+            </a>
+            <a class="social-link" href="https://t.me/waelha2211" target="_blank" rel="noopener noreferrer" aria-label="تليجرام (يفتح في نافذة جديدة)">
+              <span class="social-mark" aria-hidden="true">➤</span>
+              <span>تليجرام<small>تواصل عبر تيليغرام</small></span>
+            </a>
+            <a class="social-link" href="https://github.com/waelha2211-web" target="_blank" rel="noopener noreferrer" aria-label="GitHub (يفتح في نافذة جديدة)">
+              <span class="social-mark" aria-hidden="true">&lt;/&gt;</span>
+              <span>GitHub<small>الكود والمشاريع</small></span>
+            </a>
+          </div>
+        </div>
+      </section>
+    </main>
+    <footer class="footer">
+      <p>Made with ❤️ by Wael in Damascus</p>
+      <p class="footer-note">موقع شخصي لعرض رحلة التعلّم والمشاريع</p>
+    </footer>
+  </div>
+</body>
+</html>
