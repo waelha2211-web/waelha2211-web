@@ -45,6 +45,8 @@ TELEGRAM_MESSAGE_LIMIT = 4000
 TELEGRAM_MARKDOWN_PARSE_MODE = "Markdown"
 # Telegram starts throttling edits of the same message well above one per second.
 TELEGRAM_EDIT_INTERVAL_SECONDS = 1.0
+# How often the waiting placeholder redraws itself before the first token arrives.
+PLACEHOLDER_FRAME_SECONDS = 1.1
 STREAMING_PLACEHOLDER_TEXT = "⏳ عم بجهّز الجواب…"
 EMPTY_ANSWER_TEXT = "ما قدرت أطلع إجابة هالمرة. جرّب مرة تانية."
 # Only messages at least this long are worth a second model call for memory.
@@ -54,10 +56,18 @@ MEMORY_CATEGORIES = (
     "learning", "interest", "preference", "goal", "project", "work", "tools", "general",
 )
 
-logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
+def configure_logging():
+    """Exactly one stdout handler, so every line is logged once and not three times."""
+    root = logging.getLogger()
+    for handler in list(root.handlers):
+        root.removeHandler(handler)
+    handler = logging.StreamHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+
+
+configure_logging()
 # httpx logs request URLs at INFO level, and Telegram URLs contain the bot token.
 for sdk_logger in ("httpx", "httpcore", "openai", "google.genai"):
     logging.getLogger(sdk_logger).setLevel(logging.WARNING)
@@ -981,11 +991,41 @@ async def stream_reply_to_telegram(message, providers, messages, system_instruct
         deadline = time.monotonic() + REPLY_TIMEOUT_SECONDS
     placeholder = await message.reply_text(STREAMING_PLACEHOLDER_TEXT)
     state = {"buffer": "", "shown": "", "last_edit": 0.0, "edit_uncertain": False}
+    # The placeholder keeps moving until the first token lands, so a slow provider
+    # reads as work in progress instead of a stuck message.
+    first_text_seen = asyncio.Event()
+
+    async def animate_placeholder():
+        frames = (
+            "⏳ عم بجهّز الجواب",
+            "⏳ عم بجهّز الجواب.",
+            "⏳ عم بجهّز الجواب..",
+            "⏳ عم بجهّز الجواب…",
+        )
+        index = 0
+        while not first_text_seen.is_set():
+            try:
+                await asyncio.wait_for(first_text_seen.wait(), timeout=PLACEHOLDER_FRAME_SECONDS)
+                return
+            except asyncio.TimeoutError:
+                pass
+            if first_text_seen.is_set() or state["shown"]:
+                return
+            index = (index + 1) % len(frames)
+            try:
+                await placeholder.edit_text(frames[index])
+            except Exception:
+                return
+
+    animation = asyncio.create_task(animate_placeholder())
 
     async def on_delta(fragment):
         state["buffer"] += fragment
+        if not first_text_seen.is_set():
+            first_text_seen.set()
         now = time.monotonic()
-        if now - state["last_edit"] < TELEGRAM_EDIT_INTERVAL_SECONDS:
+        # The first visible text goes up immediately; only later edits are throttled.
+        if state["shown"] and now - state["last_edit"] < TELEGRAM_EDIT_INTERVAL_SECONDS:
             return
         text = state["buffer"].strip()
         if not text or text == state["shown"] or len(text) > TELEGRAM_MESSAGE_LIMIT:
@@ -1016,6 +1056,10 @@ async def stream_reply_to_telegram(message, providers, messages, system_instruct
         else:
             await discard_message(placeholder)
             raise
+    finally:
+        first_text_seen.set()
+        if not animation.done():
+            animation.cancel()
     answer = answer.strip() or EMPTY_ANSWER_TEXT
     chunks = split_message_text(answer)
     first_chunk = chunks[0]
