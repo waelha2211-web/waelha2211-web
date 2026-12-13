@@ -21,52 +21,75 @@
 .bb-over.show{display:grid}
 .bb-modal{width:min(100%,320px);padding:28px 26px;border:1px solid var(--line);border-radius:20px;background:#132240;box-shadow:var(--shadow);text-align:center}
 .bb-modal h2{margin:0 0 6px;color:var(--rose)}.bb-modal p{margin:0 0 18px;color:var(--muted)}
-@media(max-width:480px){.scores{gap:5px}.score span{font-size:11px}.score b{font-size:21px}.bb-slot{min-height:78px;padding:6px}.bb-mini i{width:12px;height:12px}}
+@media(max-width:720px){.header{align-items:flex-start;flex-direction:column}}
+@media(max-width:480px){.shell{width:calc(100% - 24px)}.nav a{padding:7px 10px;font-size:12px}.scores{gap:5px}.score span{font-size:11px}.score b{font-size:21px}.bb-slot{min-height:78px;padding:6px}.bb-mini i{width:12px;height:12px}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
-</style></head><body><div class="shell"><header class="header"><a class="brand" href="index.html" aria-label="وائل، الصفحة الرئيسية"><b aria-hidden="true">و</b><span>وائل<small>مطور ويب من دمشق</small></span></a><nav class="nav" aria-label="التنقل الرئيسي"><a href="index.html">الرئيسية</a><a href="game.html">لعبة X-O</a><a href="block_blast.html" aria-current="page">بلوك بلاست</a><a href="calculator.html">الآلة الحاسبة</a></nav></header><main class="main"><div class="pageintro"><span class="eyebrow">مشروع تفاعلي</span><h1>بلوك بلاست 🧩</h1><p>وائل | رتّب القطع واملأ صفوف الشبكة</p></div><section class="panel game"><div class="scores"><div class="score sx"><span>النقاط</span><b id="score">0</b></div><div class="score so"><span>أفضل نتيجة</span><b id="best">0</b></div><div class="score sd"><span>خطوط ممسوحة</span><b id="lines">0</b></div></div><p class="status" id="status" role="status" aria-live="polite">اسحب قطعة وحطّها على الشبكة</p><div class="bb-stage"><div class="bb-grid" id="grid" role="group" aria-label="شبكة اللعب 8 في 8"></div><div class="bb-tray" id="tray" role="group" aria-label="القطع المتاحة"></div></div><div class="gameactions"><button class="button primary" id="newGame" type="button">لعبة جديدة 🔄</button><a class="button secondary" href="index.html">رجوع لموقعي</a></div><p class="hint">اسحب بالإصبع أو الماوس، أو اختَر قطعة وبعدها اضغط على الخانة</p></section></main><footer class="footer">Made with ❤️ by Wael in Damascus</footer></div><div class="bb-ghost" id="ghost" aria-hidden="true"></div><div class="bb-over" id="over"><div class="bb-modal" role="dialog" aria-modal="true" aria-labelledby="overTitle"><h2 id="overTitle">ما بقيت مساحة!</h2><p>نتيجتك: <b id="finalScore">0</b><br>أفضل نتيجة: <b id="finalBest">0</b></p><button class="button primary" id="again" type="button">العب من جديد</button></div></div><script>(()=>{const N=8,CELLS=N*N,COLORS=['#67d4e8','#87e0b5','#ff8c9d','#a78bfa','#fbbf24','#fb923c','#38bdf8','#f472b6'];const SHAPES=[[[1]],[[1,1]],[[1],[1]],[[1,1,1]],[[1],[1],[1]],[[1,1,1,1]],[[1],[1],[1],[1]],[[1,1],[1,1]],[[1,1,1],[1,1,1],[1,1,1]],[[1,0],[1,1]],[[0,1],[1,1]],[[1,1],[1,0]],[[1,1],[0,1]],[[1,1,1],[0,1,0]],[[0,1,0],[1,1,1]],[[1,1,1],[1,0,0]],[[1,1,1],[0,0,1]],[[1,1,0],[0,1,1]],[[0,1,1],[1,1,0]]];const KEY='blockBlastBest';
+</style></head><body><div class="shell"><header class="header"><a class="brand" href="index.html" aria-label="وائل، الصفحة الرئيسية"><b aria-hidden="true">و</b><span>وائل<small>مطور ويب من دمشق</small></span></a><nav class="nav" aria-label="التنقل الرئيسي"><a href="index.html">الرئيسية</a><a href="game.html">لعبة X-O</a><a href="block_blast.html" aria-current="page">بلوك بلاست</a><a href="calculator.html">الآلة الحاسبة</a></nav></header><main class="main"><div class="pageintro"><span class="eyebrow">مشروع تفاعلي</span><h1>بلوك بلاست 🧩</h1><p>وائل | رتّب القطع واملأ صفوف الشبكة</p></div><section class="panel game"><div class="scores"><div class="score sx"><span>النقاط</span><b id="score">0</b></div><div class="score so"><span>أفضل نتيجة</span><b id="best">0</b></div><div class="score sd"><span>خطوط ممسوحة</span><b id="lines">0</b></div></div><p class="status" id="status" role="status" aria-live="polite">اسحب قطعة وحطّها على الشبكة</p><div class="bb-stage"><div class="bb-grid" id="grid" role="group" aria-label="شبكة اللعب 8 في 8"></div><div class="bb-tray" id="tray" role="group" aria-label="القطع المتاحة"></div></div><div class="gameactions"><button class="button primary" id="newGame" type="button">لعبة جديدة 🔄</button><a class="button secondary" href="index.html">رجوع لموقعي</a></div><p class="hint">اسحب بالإصبع أو الماوس، أو اختَر قطعة وبعدها اضغط على الخانة. بلوحة المفاتيح: اختَر القطعة بـEnter، تنقّل بالأسهم، ثم اضغط Enter للوضع</p></section></main><footer class="footer">Made with ❤️ by Wael in Damascus</footer></div><div class="bb-ghost" id="ghost" aria-hidden="true"></div><div class="bb-over" id="over"><div class="bb-modal" role="dialog" aria-modal="true" aria-labelledby="overTitle"><h2 id="overTitle">ما بقيت مساحة!</h2><p>نتيجتك: <b id="finalScore">0</b><br>أفضل نتيجة: <b id="finalBest">0</b></p><button class="button primary" id="again" type="button">العب من جديد</button></div></div><script>(()=>{const N=8,CELLS=N*N,COLORS=['#67d4e8','#87e0b5','#ff8c9d','#a78bfa','#fbbf24','#fb923c','#38bdf8','#f472b6'];const SHAPES=[[[1]],[[1,1]],[[1],[1]],[[1,1,1]],[[1],[1],[1]],[[1,1,1,1]],[[1],[1],[1],[1]],[[1,1],[1,1]],[[1,1,1],[1,1,1],[1,1,1]],[[1,0],[1,1]],[[0,1],[1,1]],[[1,1],[1,0]],[[1,1],[0,1]],[[1,1,1],[0,1,0]],[[0,1,0],[1,1,1]],[[1,1,1],[1,0,0]],[[1,1,1],[0,0,1]],[[1,1,0],[0,1,1]],[[0,1,1],[1,1,0]]];const KEY='blockBlastBest';
 const gridEl=document.getElementById('grid'),trayEl=document.getElementById('tray'),ghostEl=document.getElementById('ghost'),scoreEl=document.getElementById('score'),bestEl=document.getElementById('best'),linesEl=document.getElementById('lines'),statusEl=document.getElementById('status'),overEl=document.getElementById('over'),finalScoreEl=document.getElementById('finalScore'),finalBestEl=document.getElementById('finalBest');
-let grid=[],pieces=[],score=0,lines=0,best=Number(localStorage.getItem(KEY)||0),selected=-1,over=false,drag=null;
+const storage={get(){try{const v=Number(localStorage.getItem(KEY));return Number.isFinite(v)&&v>0?Math.floor(v):0}catch{return 0}},set(v){try{localStorage.setItem(KEY,String(v))}catch{}}};
+let grid=[],pieces=[],score=0,lines=0,best=storage.get(),selected=-1,over=false,drag=null,busy=false,generation=0;const timers=new Set();
+function later(fn,ms){const gen=generation,id=setTimeout(()=>{timers.delete(id);if(gen===generation)fn()},ms);timers.add(id);return id}
+function clearTimers(){timers.forEach(id=>clearTimeout(id));timers.clear()}
 const cells=[];
-for(let r=0;r<N;r++)for(let c=0;c<N;c++){const b=document.createElement('button');b.type='button';b.className='bb-cell';b.dataset.r=r;b.dataset.c=c;b.setAttribute('aria-label','خانة فارغة');b.addEventListener('click',()=>cellClick(r,c));gridEl.appendChild(b);cells.push(b)}
+for(let r=0;r<N;r++)for(let c=0;c<N;c++){const b=document.createElement('button');b.type='button';b.className='bb-cell';b.dataset.r=r;b.dataset.c=c;b.tabIndex=r===0&&c===0?0:-1;b.setAttribute('aria-label',`صف ${r+1}، عمود ${c+1}، خانة فارغة`);b.addEventListener('click',()=>cellClick(r,c));b.addEventListener('focus',()=>setRoving(r,c));b.addEventListener('keydown',e=>cellKey(e,r,c));gridEl.appendChild(b);cells.push(b)}
 const cellAt=(r,c)=>cells[r*N+c];
+function setRoving(r,c){cells.forEach((b,i)=>b.tabIndex=i===r*N+c?0:-1)}
+function cellKey(e,r,c){let r2=r,c2=c;if(e.key==='ArrowUp')r2--;else if(e.key==='ArrowDown')r2++;else if(e.key==='ArrowLeft')c2--;else if(e.key==='ArrowRight')c2++;else if(e.key==='Home')c2=0;else if(e.key==='End')c2=N-1;else return;e.preventDefault();r2=Math.min(N-1,Math.max(0,r2));c2=Math.min(N-1,Math.max(0,c2));setRoving(r2,c2);cellAt(r2,c2).focus()}
 const dims=s=>({h:s.length,w:s[0].length});
 function setStatus(t){statusEl.textContent=t}
 function showBest(){bestEl.textContent=best}
-function reset(){grid=Array.from({length:N},()=>Array(N).fill(null));score=0;lines=0;over=false;selected=-1;overEl.classList.remove('show');updateScores();newRound();render()}
-function updateScores(){scoreEl.textContent=score;linesEl.textContent=lines;showBest()}
+function reset(){generation++;clearTimers();cancelDrag();grid=Array.from({length:N},()=>Array(N).fill(null));score=0;lines=0;over=false;busy=false;selected=-1;overEl.classList.remove('show');setRoving(0,0);updateScores();newRound();render()}
+function updateScores(){if(score>best){best=score;storage.set(best)}scoreEl.textContent=score;linesEl.textContent=lines;showBest()}
 function canPlace(shape,r,c){const{h,w}=dims(shape);if(r<0||c<0||r+h>N||c+w>N)return false;for(let i=0;i<h;i++)for(let j=0;j<w;j++)if(shape[i][j]&&grid[r+i][c+j])return false;return true}
 function fitsAnywhere(shape){for(let r=0;r<N;r++)for(let c=0;c<N;c++)if(canPlace(shape,r,c))return true;return false}
 function newRound(){let tries=0;do{pieces=[];for(let i=0;i<3;i++){const shape=SHAPES[Math.floor(Math.random()*SHAPES.length)],color=COLORS[Math.floor(Math.random()*COLORS.length)];pieces.push({shape,color,used:false})}tries++}while(tries<25&&!pieces.some(p=>fitsAnywhere(p.shape)))}
-function render(preview){const set=new Map();if(preview)preview.cells.forEach(([r,c])=>set.set(r+','+c,preview.color));
- for(let r=0;r<N;r++)for(let c=0;c<N;c++){const b=cellAt(r,c),v=grid[r][c],p=set.get(r+','+c);b.classList.remove('on','preview');
-  if(v){b.style.backgroundColor=v;b.classList.add('on');b.setAttribute('aria-label','خانة مليانة')}
-  else if(p){b.style.backgroundColor=p;b.classList.add('on','preview');b.setAttribute('aria-label','مكان القطعة')}
-  else{b.style.backgroundColor='';b.setAttribute('aria-label','خانة فارغة')}}
+function render(preview,keepPop=false){const set=new Map();if(preview)preview.cells.forEach(([r,c])=>set.set(r+','+c,preview.color));
+ for(let r=0;r<N;r++)for(let c=0;c<N;c++){const b=cellAt(r,c),v=grid[r][c],pv=set.get(r+','+c);b.classList.remove('on','preview');if(!keepPop)b.classList.remove('pop');
+  const where=`صف ${r+1}، عمود ${c+1}، `;
+  if(v){b.style.backgroundColor=v;b.classList.add('on');b.setAttribute('aria-label',where+'خانة مليانة')}
+  else if(pv){b.style.backgroundColor=pv;b.classList.add('on','preview');b.setAttribute('aria-label',where+'مكان القطعة')}
+  else{b.style.backgroundColor='';b.setAttribute('aria-label',where+'خانة فارغة')}}
  renderTray()}
-function renderTray(){trayEl.innerHTML='';pieces.forEach((p,i)=>{const slot=document.createElement('button');slot.type='button';slot.className='bb-slot'+(p.used?' taken':'')+(selected===i?' sel':'');slot.setAttribute('aria-label',p.used?'قطعة مستعملة':'قطعة '+(i+1));
-  const{h,w}=dims(p.shape),mini=document.createElement('div');mini.className='bb-mini';mini.style.gridTemplateColumns=`repeat(${w},14px)`;for(let r=0;r<h;r++)for(let c=0;c<w;c++){const s=document.createElement('i');if(p.shape[r][c])s.style.background=p.color;else s.style.visibility='hidden';mini.appendChild(s)}slot.appendChild(mini);
-  if(!p.used)slot.addEventListener('pointerdown',e=>startDrag(e,i));trayEl.appendChild(slot)})}
-function place(i,r,c){const p=pieces[i];if(!p||p.used||!canPlace(p.shape,r,c))return false;const{h,w}=dims(p.shape);let gained=0;
+function shapeCells(shape){return shape.flat().filter(Boolean).length}
+function selectPiece(i,announce=true){const p=pieces[i];if(over||busy||!p||p.used)return false;selected=i;renderTray();if(announce)setStatus('اخترت قطعة، اضغط على الخانة');return true}
+function renderTray(){trayEl.innerHTML='';pieces.forEach((p,i)=>{const slot=document.createElement('button');slot.type='button';slot.className='bb-slot'+(p.used?' taken':'')+(selected===i?' sel':'');slot.disabled=p.used;slot.setAttribute('aria-pressed',selected===i?'true':'false');
+  const{h,w}=dims(p.shape);slot.setAttribute('aria-label',p.used?`قطعة ${i+1} مستعملة`:`قطعة ${i+1}، ${shapeCells(p.shape)} مربعات، ${h} في ${w}`);
+  const mini=document.createElement('span');mini.className='bb-mini';mini.setAttribute('aria-hidden','true');mini.style.gridTemplateColumns=`repeat(${w},auto)`;for(let r=0;r<h;r++)for(let c=0;c<w;c++){const q=document.createElement('i');if(p.shape[r][c])q.style.background=p.color;else q.style.visibility='hidden';mini.appendChild(q)}slot.appendChild(mini);
+  if(!p.used){slot.addEventListener('pointerdown',e=>startDrag(e,i));slot.addEventListener('click',()=>selectPiece(i));slot.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();selectPiece(i)}})}
+  trayEl.appendChild(slot)})}
+function place(i,r,c){const p=pieces[i];if(over||busy||!p||p.used||!canPlace(p.shape,r,c))return false;const{h,w}=dims(p.shape);let gained=0;
  for(let a=0;a<h;a++)for(let b=0;b<w;b++)if(p.shape[a][b]){grid[r+a][c+b]=p.color;gained++}
  p.used=true;score+=gained;selected=-1;
  const fullR=[],fullC=[];for(let a=0;a<N;a++)if(grid[a].every(Boolean))fullR.push(a);for(let b=0;b<N;b++){let ok=true;for(let a=0;a<N;a++)if(!grid[a][b])ok=false;if(ok)fullC.push(b)}
  const cleared=fullR.length+fullC.length;
- if(cleared){const affected=new Set();fullR.forEach(a=>{for(let b=0;b<N;b++)affected.add(a+','+b)});fullC.forEach(b=>{for(let a=0;a<N;a++)affected.add(a+','+b)});affected.forEach(k=>{const[a,b]=k.split(',').map(Number);if(grid[a][b])cellAt(a,b).classList.add('pop')});
-  setTimeout(()=>{fullR.forEach(a=>grid[a]=Array(N).fill(null));fullC.forEach(b=>{for(let a=0;a<N;a++)grid[a][b]=null});score+=10*cleared*cleared;lines+=cleared;if(!pieces.some(q=>!q.used)&&!over){updateScores();setStatus(cleared>1?`مسحت ${cleared} خطوط 🎉`:'خط كامل 👏');newRound();render();return}updateScores();setStatus(cleared>1?`مسحت ${cleared} خطوط 🎉`:'خط كامل 👏');render();checkEnd()},200);
-  updateScores();setStatus('مسحت '+cleared+(cleared>1?' خطوط':' خط'));
- }else{updateScores();setStatus('تمام 👍')}
- if(!pieces.some(q=>!q.used)){newRound();render();if(over)return true;checkEnd();return true}
+ updateScores();
+ if(cleared){busy=true;const affected=new Set();fullR.forEach(a=>{for(let b=0;b<N;b++)affected.add(a+','+b)});fullC.forEach(b=>{for(let a=0;a<N;a++)affected.add(a+','+b)});
+  render(null,true);affected.forEach(k=>{const[a,b]=k.split(',').map(Number);cellAt(a,b).classList.add('pop')});
+  setStatus('مسحت '+cleared+(cleared>1?' خطوط 🎉':' خط 👏'));
+  later(()=>{fullR.forEach(a=>grid[a]=Array(N).fill(null));fullC.forEach(b=>{for(let a=0;a<N;a++)grid[a][b]=null});
+   score+=10*cleared*cleared;lines+=cleared;busy=false;updateScores();
+   if(!pieces.some(q=>!q.used))newRound();
+   render();checkEnd()},200);
+  return true}
+ setStatus('تمام 👍');
+ if(!pieces.some(q=>!q.used))newRound();
  render();checkEnd();return true}
-function checkEnd(){if(over)return;const any=pieces.some(p=>!p.used&&fitsAnywhere(p.shape));if(any)return;over=true;if(score>best){best=score;localStorage.setItem(KEY,String(best))}updateScores();finalScoreEl.textContent=score;finalBestEl.textContent=best;setStatus('خلصت المساحة 😅');setTimeout(()=>overEl.classList.add('show'),260)}
-function cellClick(r,c){if(over)return;if(selected<0){setStatus('اختر قطعة من تحت أول');return}const p=pieces[selected];if(!p||p.used)return;const{h,w}=dims(p.shape);const r0=Math.min(Math.max(r-Math.floor((h-1)/2),0),N-h),c0=Math.min(Math.max(c-Math.floor((w-1)/2),0),N-w);if(place(selected,r0,c0))setStatus('تمام 👍');else setStatus('ما بتزبط هون، جرّب خانة تانية')}
-function startDrag(e,i){if(over)return;const p=pieces[i];if(!p||p.used)return;e.preventDefault();selected=i;renderTray();
- drag={i,startX:e.clientX,startY:e.clientY,moving:false,touch:e.pointerType!=='mouse'};window.addEventListener('pointermove',onMove);window.addEventListener('pointerup',onUp,{once:true})}
+function checkEnd(){if(over||busy)return;const any=pieces.some(p=>!p.used&&fitsAnywhere(p.shape));if(any)return;over=true;updateScores();finalScoreEl.textContent=score;finalBestEl.textContent=best;setStatus('خلصت المساحة 😅');later(()=>{overEl.classList.add('show');document.getElementById('again').focus()},260)}
+function cellClick(r,c){if(over)return;if(busy){setStatus('عم نمسح الخطوط، لحظة');return}if(selected<0){setStatus('اختر قطعة من تحت أول');return}const p=pieces[selected];if(!p||p.used)return;const{h,w}=dims(p.shape);const r0=Math.min(Math.max(r-Math.floor((h-1)/2),0),N-h),c0=Math.min(Math.max(c-Math.floor((w-1)/2),0),N-w);if(!place(selected,r0,c0))setStatus('ما بتزبط هون، جرّب خانة تانية')}
+function startDrag(e,i){if(over||busy)return;const p=pieces[i];if(!p||p.used)return;if(e.button!==undefined&&e.button!==0)return;e.preventDefault();selected=i;renderTray();
+ drag={i,startX:e.clientX,startY:e.clientY,moving:false,touch:e.pointerType!=='mouse',target:null};window.addEventListener('pointermove',onMove);window.addEventListener('pointerup',onUp,{once:true});window.addEventListener('pointercancel',onCancel,{once:true})}
 function onMove(e){if(!drag)return;if(!drag.moving&&Math.hypot(e.clientX-drag.startX,e.clientY-drag.startY)<6)return;drag.moving=true;
  const p=pieces[drag.i],{h,w}=dims(p.shape),rect=gridEl.getBoundingClientRect(),pitch=rect.width/N,off=drag.touch?-58:0,gx=e.clientX,gy=e.clientY+off;
+ drawGhost(p,gx,gy,pitch);
+ if(gx<rect.left||gx>=rect.right||gy<rect.top||gy>=rect.bottom){drag.target=null;render();return}
  const c=Math.floor((gx-rect.left)/pitch),r=Math.floor((gy-rect.top)/pitch),r0=Math.min(Math.max(r-Math.floor((h-1)/2),0),N-h),c0=Math.min(Math.max(c-Math.floor((w-1)/2),0),N-w);
- drawGhost(p,gx,gy,pitch);if(canPlace(p.shape,r0,c0)){const list=[];for(let a=0;a<h;a++)for(let b=0;b<w;b++)if(p.shape[a][b])list.push([r0+a,c0+b]);drag.target={r:r0,c:c0,cells:list};render({cells:list,color:p.color})}else{drag.target=null;render()}}
+ if(canPlace(p.shape,r0,c0)){const list=[];for(let a=0;a<h;a++)for(let b=0;b<w;b++)if(p.shape[a][b])list.push([r0+a,c0+b]);drag.target={r:r0,c:c0,cells:list};render({cells:list,color:p.color})}else{drag.target=null;render()}}
 function drawGhost(p,x,y,pitch){const{h,w}=dims(p.shape);ghostEl.style.display='grid';ghostEl.style.gridTemplateColumns=`repeat(${w},${pitch-6}px)`;ghostEl.style.left=x+'px';ghostEl.style.top=y+'px';ghostEl.innerHTML='';for(let r=0;r<h;r++)for(let c=0;c<w;c++){const s=document.createElement('i');s.style.height=(pitch-6)+'px';if(p.shape[r][c])s.style.background=p.color;else s.style.visibility='hidden';ghostEl.appendChild(s)}}
-function onUp(){window.removeEventListener('pointermove',onMove);ghostEl.style.display='none';ghostEl.innerHTML='';const d=drag;drag=null;if(!d)return;if(d.moving){if(d.target){place(d.i,d.target.r,d.target.c)}else{render();setStatus('ما بتزبط هون، جرّب خانة تانية')}}else{render();setStatus('اخترت قطعة، اضغط على الخانة')}}
+function endDragListeners(){window.removeEventListener('pointermove',onMove);window.removeEventListener('pointerup',onUp);window.removeEventListener('pointercancel',onCancel)}
+function cancelDrag(){endDragListeners();ghostEl.style.display='none';ghostEl.innerHTML='';drag=null}
+function onCancel(){if(!drag)return;cancelDrag();render();setStatus('انلغى السحب، اختَر قطعة من جديد')}
+function onUp(){const d=drag;cancelDrag();if(!d)return;if(d.moving){if(d.target){place(d.i,d.target.r,d.target.c)}else{render();setStatus('ما بتزبط هون، جرّب خانة تانية')}}else{render();setStatus('اخترت قطعة، اضغط على الخانة')}}
 document.getElementById('newGame').addEventListener('click',()=>{setStatus('اسحب قطعة وحطّها على الشبكة');reset()});
 document.getElementById('again').addEventListener('click',()=>{setStatus('اسحب قطعة وحطّها على الشبكة');reset()});
+overEl.addEventListener('keydown',e=>{if(e.key==='Tab'){e.preventDefault();document.getElementById('again').focus()}});
 reset()})();</script></body></html>
