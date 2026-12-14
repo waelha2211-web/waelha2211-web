@@ -1,0 +1,156 @@
+"""قلب بوت مصاريف العائلة: قاعدة البيانات والحسابات والتقارير (بدون تيليغرام)."""
+import os, re, sqlite3
+from datetime import datetime, timedelta, date
+from zoneinfo import ZoneInfo
+
+TZ = ZoneInfo("Asia/Damascus")
+EXPENSE_CATS = ["🍞 أكل وشرب","🚌 مواصلات","🧾 فواتير","🏥 صحة","🎓 تعليم","🛒 تسوق","🏠 بيت","🎁 هدايا","✨ أخرى"]
+INCOME_CATS  = ["💼 راتب","🛠 عمل إضافي","🎁 هدية","💱 تصريف","✨ أخرى"]
+
+def now(): return datetime.now(TZ)
+
+class DB:
+    """SQLite محلياً، وPostgres (Neon) عند وجود DATABASE_URL."""
+    def __init__(self, path="finance.db"):
+        self.url = os.getenv("DATABASE_URL","")
+        self.pg = self.url.startswith(("postgres://","postgresql://"))
+        if self.pg:
+            import psycopg
+            self.conn = psycopg.connect(self.url, autocommit=True)
+        else:
+            self.conn = sqlite3.connect(path, check_same_thread=False)
+            self.conn.row_factory = sqlite3.Row
+        self._init()
+    def _q(self, sql):
+        return sql.replace("?","%s") if self.pg else sql
+    def execute(self, sql, args=()):
+        cur = self.conn.cursor()
+        cur.execute(self._q(sql), args)
+        return cur
+    def _init(self):
+        idcol = "SERIAL PRIMARY KEY" if self.pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        self.execute(f"""CREATE TABLE IF NOT EXISTS transactions(
+            id {idcol}, kind TEXT, amount REAL, currency TEXT, category TEXT,
+            note TEXT, person TEXT, user_id BIGINT, rate REAL, created_at TEXT)""")
+        self.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
+        if not self.pg: self.conn.commit()
+    def get_setting(self, key, default=None):
+        cur = self.execute("SELECT value FROM settings WHERE key=?", (key,))
+        row = cur.fetchone()
+        return (row[0] if self.pg else row["value"]) if row else default
+    def set_setting(self, key, value):
+        if self.pg:
+            self.execute("INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=EXCLUDED.value",(key,str(value)))
+        else:
+            self.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",(key,str(value)))
+            self.conn.commit()
+    @property
+    def rate(self):  # كم ليرة مقابل الدولار
+        return float(self.get_setting("usd_rate", "12000"))
+    def add(self, kind, amount, currency, category, note, person, user_id):
+        self.execute("INSERT INTO transactions(kind,amount,currency,category,note,person,user_id,rate,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                     (kind, amount, currency, category, note, person, user_id, self.rate, now().isoformat()))
+        if not self.pg: self.conn.commit()
+    def delete_last(self, user_id):
+        cur = self.execute("SELECT id,kind,amount,currency,category FROM transactions WHERE user_id=? ORDER BY id DESC LIMIT 1",(user_id,))
+        row = cur.fetchone()
+        if not row: return None
+        vals = list(row) if self.pg else [row[k] for k in ("id","kind","amount","currency","category")]
+        self.execute("DELETE FROM transactions WHERE id=?", (vals[0],))
+        if not self.pg: self.conn.commit()
+        return vals
+    def rows_between(self, start, end):
+        cur = self.execute("SELECT kind,amount,currency,category,note,person,rate,created_at FROM transactions WHERE created_at>=? AND created_at<? ORDER BY created_at",
+                           (start.isoformat(), end.isoformat()))
+        cols = ["kind","amount","currency","category","note","person","rate","created_at"]
+        return [dict(zip(cols, r)) if self.pg else {c: r[c] for c in cols} for r in cur.fetchall()]
+
+def to_syp(amount, currency, rate):
+    return amount * rate if currency == "USD" else amount
+
+def fmt_syp(v): return f"{v:,.0f} ل.س"
+def fmt_usd(v): return f"${v:,.2f}"
+
+def period_bounds(kind, ref=None):
+    ref = ref or now()
+    if kind == "day":
+        s = ref.replace(hour=0,minute=0,second=0,microsecond=0); return s, s+timedelta(days=1), "اليوم"
+    if kind == "week":  # الأسبوع يبدأ الجمعة
+        s = ref.replace(hour=0,minute=0,second=0,microsecond=0)
+        s -= timedelta(days=(s.weekday()-4) % 7)
+        return s, s+timedelta(days=7), "هالأسبوع"
+    s = ref.replace(day=1,hour=0,minute=0,second=0,microsecond=0)
+    e = (s+timedelta(days=32)).replace(day=1)
+    return s, e, "هالشهر"
+
+def report(db, kind):
+    s, e, label = period_bounds(kind)
+    rows = db.rows_between(s, e)
+    rate = db.rate
+    inc = sum(to_syp(r["amount"], r["currency"], r["rate"]) for r in rows if r["kind"]=="income")
+    exp = sum(to_syp(r["amount"], r["currency"], r["rate"]) for r in rows if r["kind"]=="expense")
+    net = inc - exp
+    lines = [f"📊 تقرير {label}  ({s.date()} ← {(e-timedelta(days=1)).date()})",
+             f"💵 سعر الصرف المعتمد: {rate:,.0f} ل.س/$", ""]
+    if not rows:
+        lines.append("ما في حركات مسجلة بهالفترة بعد 🌱")
+        return "\n".join(lines)
+    lines += [f"🟢 الدخل: {fmt_syp(inc)}  ({fmt_usd(inc/rate)})",
+              f"🔴 المصروف: {fmt_syp(exp)}  ({fmt_usd(exp/rate)})",
+              f"{'✅' if net>=0 else '⚠️'} الصافي: {fmt_syp(net)}  ({fmt_usd(net/rate)})"]
+    # حسب التصنيف
+    cats = {}
+    for r in rows:
+        if r["kind"]=="expense":
+            cats[r["category"]] = cats.get(r["category"],0) + to_syp(r["amount"],r["currency"],r["rate"])
+    if cats:
+        lines += ["", "🧾 المصروف حسب التصنيف:"]
+        for c,v in sorted(cats.items(), key=lambda x:-x[1]):
+            pct = v/exp*100 if exp else 0
+            bar = "█"*round(pct/10) + "░"*(10-round(pct/10))
+            lines.append(f"{c}: {fmt_syp(v)} ({pct:.0f}%) {bar}")
+    # حسب الشخص
+    people = {}
+    for r in rows:
+        if r["kind"]=="expense":
+            people[r["person"]] = people.get(r["person"],0) + to_syp(r["amount"],r["currency"],r["rate"])
+    if len(people) > 1:
+        lines += ["", "👥 مين صرف:"]
+        for p,v in sorted(people.items(), key=lambda x:-x[1]):
+            lines.append(f"• {p}: {fmt_syp(v)}")
+    # لمسات ذكية
+    days = max(1, (min(e, now()) - s).days + (1 if kind!="day" else 0))
+    if kind != "day" and exp:
+        lines += ["", f"📅 معدل المصروف اليومي: {fmt_syp(exp/days)}"]
+    if inc and exp:
+        save_pct = net/inc*100
+        lines.append(f"🐷 نسبة الادخار من الدخل: {save_pct:.0f}% " + ("ممتاز! 🌟" if save_pct>=20 else "منيح، فينا نحسّن 💪" if save_pct>=0 else "انتبه، المصروف أكبر من الدخل 🚨"))
+    budget = float(db.get_setting("monthly_budget","0") or 0)
+    if kind=="month" and budget:
+        pct = exp/budget*100
+        lines.append(f"🎯 ميزانية الشهر: {fmt_syp(exp)} من {fmt_syp(budget)} ({pct:.0f}%)" + (" 🚨 تجاوزنا الميزانية!" if pct>100 else " ⚠️ قربنا من الحد" if pct>=80 else " ✅ ضمن الحد"))
+    return "\n".join(lines)
+
+NUM_WORDS = {"ألف":1000,"الف":1000,"مليون":1000000}
+def parse_quick(text):
+    """إدخال سريع: «مصروف 50 ألف أكل خبز» / «دخل 100 دولار راتب» / «صرفت 20000 مواصلات»"""
+    t = text.strip()
+    kind = None
+    for w in ("مصروف","صرفت","دفعت","اشتريت"):
+        if t.startswith(w): kind="expense"; t=t[len(w):].strip(); break
+    if not kind:
+        for w in ("دخل","قبضت","استلمت","راتب"):
+            if t.startswith(w): kind="income"; t=t[len(w):].strip(); break
+    if not kind: return None
+    m = re.search(r"([\d][\d,\.]*)\s*(ألف|الف|مليون)?", t)
+    if not m: return None
+    amount = float(m.group(1).replace(",",""))
+    if m.group(2): amount *= NUM_WORDS[m.group(2)]
+    currency = "USD" if ("دولار" in t or "$" in t) else "SYP"
+    rest = (t[:m.start()] + t[m.end():]).replace("دولار","").replace("$","")
+    for w in NUM_WORDS: rest = rest.replace(w,"")
+    rest = rest.strip(" -،")
+    cats = EXPENSE_CATS if kind=="expense" else INCOME_CATS
+    category = next((c for c in cats if c.split(" ",1)[1].split(" ")[0] in rest), "✨ أخرى")
+    note = rest
+    return kind, amount, currency, category, note
