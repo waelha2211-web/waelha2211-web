@@ -1,0 +1,228 @@
+"""بوت مصاريف العائلة 💰 — وائل وزوجته، ليرة سورية ودولار."""
+import os, csv, io
+from datetime import time
+from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
+                          ConversationHandler, ContextTypes, filters)
+from core import DB, report, parse_quick, EXPENSE_CATS, INCOME_CATS, fmt_syp, fmt_usd, TZ, now
+
+db = DB(os.getenv("DB_PATH", "finance.db"))
+ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").split(",") if x.strip()}
+NAMES = {}  # user_id -> الاسم المعروض، من متغير NAMES=123:وائل,456:زوجتي
+for part in os.getenv("NAMES", "").split(","):
+    if ":" in part:
+        k, v = part.split(":", 1); NAMES[int(k)] = v
+
+MENU = ReplyKeyboardMarkup(
+    [["➕ دخل", "➖ مصروف"],
+     ["📊 تقرير اليوم", "📅 تقرير الأسبوع", "🗓 تقرير الشهر"],
+     ["💱 سعر الصرف", "🎯 الميزانية", "↩️ تراجع"],
+     ["📤 تصدير Excel", "❓ مساعدة"]], resize_keyboard=True)
+AMOUNT, CURRENCY, CATEGORY, NOTE = range(4)
+
+def allowed(update):
+    return not ALLOWED or update.effective_user.id in ALLOWED
+def person(update):
+    u = update.effective_user
+    return NAMES.get(u.id, u.first_name or "؟")
+async def guard(update):
+    if allowed(update): return True
+    await update.effective_message.reply_text("🔒 هالبوت خاص بالعائلة بس.")
+    return False
+
+async def start(update, ctx):
+    if not await guard(update): return
+    await update.message.reply_text(
+        f"أهلاً {person(update)} 👋\nأنا دفتر مصاريف العائلة 💰\n"
+        "سجّل كل ليرة بتدخل وبتخرج، وأنا بحسب وببعت تقارير يومية وأسبوعية وشهرية.\n\n"
+        "✍️ إدخال سريع: اكتب «مصروف 50 ألف أكل خبز» أو «دخل 100 دولار راتب»\n"
+        "أو استخدم الأزرار تحت 👇", reply_markup=MENU)
+
+async def help_cmd(update, ctx):
+    if not await guard(update): return
+    await update.message.reply_text(
+        "❓ كيف بستخدم البوت؟\n\n"
+        "• أزرار ➕ دخل / ➖ مصروف: خطوة خطوة (مبلغ ← عملة ← تصنيف ← ملاحظة)\n"
+        "• إدخال سريع برسالة وحدة: «صرفت 20000 مواصلات» / «قبضت 300 دولار»\n"
+        "• 💱 سعر الصرف: حدّث سعر الدولار، وكل التقارير بتحوّل تلقائياً\n"
+        "• 🎯 الميزانية: حدّد ميزانية الشهر وبنبّهك عند 80%\n"
+        "• ↩️ تراجع: بيحذف آخر حركة سجلتها إنت\n"
+        "• التقارير التلقائية: كل يوم 9 المسا، وكل جمعة، وأول كل شهر — بتوصلك إنت وزوجتك 📬",
+        reply_markup=MENU)
+
+# ---------- تدفق الإدخال بالأزرار ----------
+async def begin_add(update, ctx, kind):
+    if not await guard(update): return ConversationHandler.END
+    ctx.user_data["tx"] = {"kind": kind}
+    await update.message.reply_text("💵 قديش المبلغ؟ (اكتب الرقم بس، مثال: 50000 أو 100)")
+    return AMOUNT
+async def got_amount(update, ctx):
+    try:
+        amount = float(update.message.text.replace(",", "").replace("٬", ""))
+        assert amount > 0
+    except Exception:
+        await update.message.reply_text("⚠️ اكتب رقم صحيح، مثال: 50000")
+        return AMOUNT
+    ctx.user_data["tx"]["amount"] = amount
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🇸🇾 ليرة سورية", callback_data="cur:SYP"),
+                                InlineKeyboardButton("🇺🇸 دولار", callback_data="cur:USD")]])
+    await update.message.reply_text("بأي عملة؟", reply_markup=kb)
+    return CURRENCY
+async def got_currency(update, ctx):
+    q = update.callback_query; await q.answer()
+    ctx.user_data["tx"]["currency"] = q.data.split(":")[1]
+    cats = EXPENSE_CATS if ctx.user_data["tx"]["kind"] == "expense" else INCOME_CATS
+    rows = [[InlineKeyboardButton(c, callback_data=f"cat:{c}")] for c in cats]
+    await q.edit_message_text("شو التصنيف؟", reply_markup=InlineKeyboardMarkup(rows))
+    return CATEGORY
+async def got_category(update, ctx):
+    q = update.callback_query; await q.answer()
+    ctx.user_data["tx"]["category"] = q.data.split(":", 1)[1]
+    await q.edit_message_text("📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
+    return NOTE
+async def got_note(update, ctx):
+    tx = ctx.user_data.pop("tx")
+    note = "" if update.message.text.strip() == "-" else update.message.text.strip()
+    await save_and_confirm(update, ctx, tx["kind"], tx["amount"], tx["currency"], tx["category"], note)
+    return ConversationHandler.END
+async def cancel(update, ctx):
+    ctx.user_data.pop("tx", None)
+    await update.message.reply_text("انلغت العملية 👍", reply_markup=MENU)
+    return ConversationHandler.END
+
+async def save_and_confirm(update, ctx, kind, amount, currency, category, note):
+    db.add(kind, amount, currency, category, note, person(update), update.effective_user.id)
+    rate = db.rate
+    conv = fmt_usd(amount / rate) if currency == "SYP" else fmt_syp(amount * rate)
+    shown = fmt_syp(amount) if currency == "SYP" else fmt_usd(amount)
+    icon = "🟢 دخل" if kind == "income" else "🔴 مصروف"
+    await update.effective_message.reply_text(
+        f"✅ تسجّل {icon}: {shown} (≈ {conv})\n{category}" + (f" — {note}" if note else "") +
+        f"\n👤 سجّلها: {person(update)}", reply_markup=MENU)
+    # تنبيه للطرف التاني
+    for uid in ALLOWED:
+        if uid != update.effective_user.id:
+            try:
+                await ctx.bot.send_message(uid, f"🔔 {person(update)} سجّل {icon}: {shown} {category}" + (f" — {note}" if note else ""))
+            except Exception: pass
+    # تنبيه الميزانية
+    if kind == "expense":
+        budget = float(db.get_setting("monthly_budget", "0") or 0)
+        if budget:
+            from core import period_bounds
+            s, e, _ = period_bounds("month")
+            exp = sum((r["amount"] * r["rate"] if r["currency"] == "USD" else r["amount"])
+                      for r in db.rows_between(s, e) if r["kind"] == "expense")
+            if exp >= budget:
+                await update.effective_message.reply_text("🚨 تجاوزنا ميزانية هالشهر!")
+            elif exp >= budget * 0.8:
+                await update.effective_message.reply_text(f"⚠️ وصلنا {exp/budget*100:.0f}% من ميزانية الشهر")
+
+# ---------- أوامر وأزرار ----------
+async def report_cmd(update, ctx, kind):
+    if not await guard(update): return
+    await update.message.reply_text(report(db, kind), reply_markup=MENU)
+async def rate_cmd(update, ctx):
+    if not await guard(update): return
+    if ctx.args:
+        try:
+            db.set_setting("usd_rate", float(ctx.args[0].replace(",", "")))
+            await update.message.reply_text(f"✅ صار سعر الصرف: {db.rate:,.0f} ل.س/$", reply_markup=MENU)
+            return
+        except ValueError: pass
+    await update.message.reply_text(
+        f"💱 سعر الصرف الحالي: {db.rate:,.0f} ل.س/$\n"
+        f"100$ = {fmt_syp(100*db.rate)}  •  1,000,000 ل.س = {fmt_usd(1000000/db.rate)}\n\n"
+        "لتحديثه اكتب: /rate 12500")
+async def budget_cmd(update, ctx):
+    if not await guard(update): return
+    if ctx.args:
+        try:
+            db.set_setting("monthly_budget", float(ctx.args[0].replace(",", "")))
+            await update.message.reply_text(f"🎯 ميزانية الشهر: {fmt_syp(float(db.get_setting('monthly_budget')))}", reply_markup=MENU)
+            return
+        except ValueError: pass
+    cur = float(db.get_setting("monthly_budget", "0") or 0)
+    await update.message.reply_text(
+        (f"🎯 ميزانية هالشهر: {fmt_syp(cur)}\n" if cur else "ما حددنا ميزانية بعد.\n") +
+        "لتحديدها اكتب: /budget 3000000")
+async def undo_cmd(update, ctx):
+    if not await guard(update): return
+    gone = db.delete_last(update.effective_user.id)
+    if gone:
+        _, kind, amount, currency, category = gone
+        shown = fmt_syp(amount) if currency == "SYP" else fmt_usd(amount)
+        await update.message.reply_text(f"↩️ انحذفت آخر حركة: {'دخل' if kind=='income' else 'مصروف'} {shown} {category}", reply_markup=MENU)
+    else:
+        await update.message.reply_text("ما في حركات إلك لأتراجع عنها 🤷", reply_markup=MENU)
+async def export_cmd(update, ctx):
+    if not await guard(update): return
+    from core import period_bounds
+    s, e, _ = period_bounds("month")
+    rows = db.rows_between(s, e)
+    buf = io.StringIO(); w = csv.writer(buf)
+    w.writerow(["التاريخ","النوع","المبلغ","العملة","بالليرة","التصنيف","ملاحظة","سجّلها"])
+    for r in rows:
+        syp = r["amount"] * r["rate"] if r["currency"] == "USD" else r["amount"]
+        w.writerow([r["created_at"][:16], "دخل" if r["kind"]=="income" else "مصروف",
+                    r["amount"], r["currency"], round(syp), r["category"], r["note"], r["person"]])
+    data = ("﻿" + buf.getvalue()).encode("utf-8")
+    await update.message.reply_document(io.BytesIO(data), filename=f"مصاريف-{now():%Y-%m}.csv",
+                                        caption="📤 حركات هالشهر (بيفتح بـ Excel)")
+
+async def quick_text(update, ctx):
+    if not await guard(update): return
+    parsed = parse_quick(update.message.text)
+    if parsed:
+        kind, amount, currency, category, note = parsed
+        await save_and_confirm(update, ctx, kind, amount, currency, category, note)
+    else:
+        await update.message.reply_text("🤔 ما فهمت عليك. جرّب: «مصروف 50 ألف أكل» أو استخدم الأزرار 👇", reply_markup=MENU)
+
+# ---------- التقارير التلقائية ----------
+async def send_report(ctx, kind, title):
+    text = f"{title}\n\n" + report(db, kind)
+    for uid in ALLOWED:
+        try: await ctx.bot.send_message(uid, text)
+        except Exception: pass
+async def daily_job(ctx): await send_report(ctx, "day", "🌙 تقرير اليوم")
+async def weekly_job(ctx): await send_report(ctx, "week", "📅 تقرير الأسبوع")
+async def monthly_job(ctx):
+    if now().day == 1:
+        await send_report(ctx, "month", "🗓 تقرير الشهر الجديد — ملخص الشهر الحالي")
+
+def main():
+    app = Application.builder().token(os.environ["BOT_TOKEN"]).build()
+    conv = ConversationHandler(
+        entry_points=[MessageHandler(filters.Regex("^➕ دخل$"), lambda u, c: begin_add(u, c, "income")),
+                      MessageHandler(filters.Regex("^➖ مصروف$"), lambda u, c: begin_add(u, c, "expense"))],
+        states={AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_amount)],
+                CURRENCY: [CallbackQueryHandler(got_currency, pattern="^cur:")],
+                CATEGORY: [CallbackQueryHandler(got_category, pattern="^cat:")],
+                NOTE: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_note)]},
+        fallbacks=[CommandHandler("cancel", cancel)])
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_cmd))
+    app.add_handler(CommandHandler("rate", rate_cmd))
+    app.add_handler(CommandHandler("budget", budget_cmd))
+    app.add_handler(CommandHandler("undo", undo_cmd))
+    app.add_handler(CommandHandler("export", export_cmd))
+    app.add_handler(conv)
+    app.add_handler(MessageHandler(filters.Regex("^📊 تقرير اليوم$"), lambda u, c: report_cmd(u, c, "day")))
+    app.add_handler(MessageHandler(filters.Regex("^📅 تقرير الأسبوع$"), lambda u, c: report_cmd(u, c, "week")))
+    app.add_handler(MessageHandler(filters.Regex("^🗓 تقرير الشهر$"), lambda u, c: report_cmd(u, c, "month")))
+    app.add_handler(MessageHandler(filters.Regex("^💱 سعر الصرف$"), rate_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^🎯 الميزانية$"), budget_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^↩️ تراجع$"), undo_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^📤 تصدير Excel$"), export_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^❓ مساعدة$"), help_cmd))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, quick_text))
+    jq = app.job_queue
+    jq.run_daily(daily_job, time=time(21, 0, tzinfo=TZ))
+    jq.run_daily(weekly_job, time=time(21, 5, tzinfo=TZ), days=(4,))  # الجمعة
+    jq.run_daily(monthly_job, time=time(9, 0, tzinfo=TZ))
+    print("💰 بوت مصاريف العائلة شغال...")
+    app.run_polling()
+
+if __name__ == "__main__":
+    main()
