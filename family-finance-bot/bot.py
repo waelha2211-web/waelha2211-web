@@ -221,8 +221,17 @@ def main():
     jq.run_daily(daily_job, time=time(21, 0, tzinfo=TZ))
     jq.run_daily(weekly_job, time=time(21, 5, tzinfo=TZ), days=(4,))  # الجمعة
     jq.run_daily(monthly_job, time=time(9, 0, tzinfo=TZ))
-    print("💰 بوت مصاريف العائلة شغال...")
-    app.run_polling()
+    # على Render المجاني: Web Service + webhook (بينام عند الخمول وبيصحى على أول رسالة)
+    # محلياً: polling
+    external = os.getenv("RENDER_EXTERNAL_URL", "")
+    port = int(os.getenv("PORT", "0") or 0)
+    if external and port:
+        print("💰 بوت مصاريف العائلة شغال (webhook)...")
+        app.run_webhook(listen="0.0.0.0", port=port, url_path=os.environ["BOT_TOKEN"],
+                        webhook_url=f"{external}/{os.environ['BOT_TOKEN']}")
+    else:
+        print("💰 بوت مصاريف العائلة شغال (polling)...")
+        app.run_polling()
 
 if __name__ == "__main__":
     main()
