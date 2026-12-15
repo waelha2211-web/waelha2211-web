@@ -59,6 +59,8 @@ async def guard(update):
 async def myid_cmd(update, ctx):
     await update.message.reply_text(f"رقم حسابك التيليغرام: {update.effective_user.id}")
 async def start(update, ctx):
+    for k in ("voice_edit", "pending_voice"):
+        ctx.user_data.pop(k, None)
     if is_daughter(update):
         await update.message.reply_text(
             f"أهلاً {DAUGHTER_NAME} 👋\nهي محفظة مصروفك 👛\n"
@@ -92,7 +94,7 @@ async def help_cmd(update, ctx):
         "• 🧾 الحركات: آخر 10 حركات، فيك تعدّل مبلغ أي وحدة أو تحذفها (مكررة/بالغلط)\n"
         "• ↩️ تراجع: بيحذف آخر حركة سجلتها إنت\n"
         "• 👧 محفظة البنت: عطيها مصروف (بينحسب مصروف عائلة مرة وحدة وبينضاف لرصيدها)، وصرفها بينقص رصيدها بس بدون ما يأثر على حساباتكم، ومن «رصيدها وحركاتها» فيك تحذف أي حركة محفظة غلط وبينسحب معها مصروف العائلة المرتبط\n"
-        "• 🎙 التسجيل الصوتي: ابعت رسالة صوتية «صرفت 200 مواصلات» وبأكد معك قبل التسجيل\n"
+        "• 🎙 التسجيل الصوتي: ابعت رسالة صوتية «صرفت 200 مواصلات» وبأكد معك قبل التسجيل، وإذا خربط بكلمة كبس «✏️ عدّل النص» وصحّحها كتابة\n"
         "• 📝 عدة أسطر برسالة وحدة: كل سطر حركة، مثل «١٠٠ مواصلات» بسطر و«١٥٠ تصوير» بسطر تاني\n"
         "• 🔁 المتكررة: إيجار واشتراكات وأقساط بتنبيه قبل الاستحقاق بيومين وتسجيل بكبسة\n"
         "• 🐷 الادخار: أهداف وحصالة بشريط تقدم\n"
@@ -140,12 +142,12 @@ async def got_note(update, ctx):
     await save_and_confirm(update, ctx, tx["kind"], tx["amount"], tx["currency"], tx["category"], note)
     return ConversationHandler.END
 async def start_reset(update, ctx):
-    for k in ("tx", "wallet", "rec", "goal"):
+    for k in ("tx", "wallet", "rec", "goal", "voice_edit", "pending_voice"):
         ctx.user_data.pop(k, None)
     await start(update, ctx)
     return ConversationHandler.END
 async def cancel(update, ctx):
-    for k in ("tx", "wallet", "rec", "goal"):
+    for k in ("tx", "wallet", "rec", "goal", "voice_edit", "pending_voice"):
         ctx.user_data.pop(k, None)
     if is_daughter(update):
         await update.message.reply_text("انلغت العملية 👍", reply_markup=DAUGHTER_MENU)
@@ -393,11 +395,12 @@ async def quick_text(update, ctx):
         # النص المعدّل بيمر بنفس تأكيد الصوتي
         if is_daughter(update):
             import re
-            m = re.search(r"([\d][\d,]*)", text.translate(AR_DIGITS))
+            m = re.search(r"([\d][\d,]*)\s*(ألف|الف|مليون)?", text.translate(AR_DIGITS))
             if not m:
-                await update.message.reply_text("ما لقيت مبلغ بالنص، جرّب مرة تانية أو استخدمي الأزرار 👇", reply_markup=DAUGHTER_MENU); return
+                ctx.user_data["voice_edit"] = True
+                await update.message.reply_text("ما لقيت مبلغ بالنص، جرّبي مرة تانية مثال: صرفت 50 قرطاسية (أو «إلغاء»)", reply_markup=DAUGHTER_MENU); return
             from core import guess_category
-            amount = float(m.group(1).replace(",", ""))
+            amount = float(m.group(1).replace(",", "")) * {"ألف": 1000, "الف": 1000, "مليون": 1000000}.get(m.group(2), 1)
             category = guess_category(text, wallet=True)
             ctx.user_data["pending_voice"] = {"text": text, "wallet": True, "amount": amount, "category": category, "note": text}
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ سجّليها", callback_data="vok:0"),
@@ -406,7 +409,8 @@ async def quick_text(update, ctx):
             await update.message.reply_text(f"✏️ النص: «{text}»\n💸 صرف {fmt_syp(amount)} {category} — صح؟", reply_markup=kb); return
         parsed = parse_quick(text) or parse_quick("مصروف " + text)
         if not parsed:
-            await update.message.reply_text("ما فهمت المبلغ من النص، جرّب: «صرفت 1300 محروقات»", reply_markup=MENU); return
+            ctx.user_data["voice_edit"] = True
+            await update.message.reply_text("ما فهمت المبلغ من النص، جرّب مرة تانية: «صرفت 1300 محروقات» (أو «إلغاء»)", reply_markup=MENU); return
         kind, amount, currency, category, note = parsed
         ctx.user_data["pending_voice"] = {"text": text, "kind": kind, "amount": amount, "currency": currency, "category": category, "note": note}
         shown = fmt_syp(amount) if currency == "SYP" else fmt_usd(amount)
@@ -910,6 +914,10 @@ def transcribe_voice(data: bytes) -> str:
         raise errors[0]
     raise RuntimeError("no_voice_provider")
 
+def fix_transcript(text):
+    """خربطات سمعية جرّبناها فعلياً: «مازوت» انسمت «مع زود»."""
+    return text.replace("مع زود", "مازوت")
+
 async def voice_handler(update, ctx):
     if not (allowed(update) or is_daughter(update)):
         await update.message.reply_text("🔒 هالبوت خاص بالعائلة بس."); return
@@ -929,14 +937,16 @@ async def voice_handler(update, ctx):
         return
     if not text:
         await update.message.reply_text("🤔 ما سمعت شي واضح، جرّب مرة تانية."); return
+    text = fix_transcript(text)
     if is_daughter(update):
         import re
-        m = re.search(r"([\d][\d,]*)", text)
+        m = re.search(r"([\d][\d,]*)\s*(ألف|الف|مليون)?", text.translate(AR_DIGITS))
         if not m:
             await update.message.reply_text(f"سمعتك: «{text}»\nبس ما لقيت مبلغ. قولي مثلاً: صرفت 50 قرطاسية")
             return
-        amount = float(m.group(1).replace(",", ""))
-        category = next((c for c in WALLET_CATS if c.split(" ",1)[1].split(" ")[0] in text), "✨ أخرى")
+        amount = float(m.group(1).replace(",", "")) * {"ألف": 1000, "الف": 1000, "مليون": 1000000}.get(m.group(2), 1)
+        from core import guess_category
+        category = guess_category(text, wallet=True)
         ctx.user_data["pending_voice"] = {"text": text, "wallet": True, "amount": amount, "category": category, "note": text}
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ سجّليها", callback_data="vok:0"),
                                     InlineKeyboardButton("✏️ عدّلي النص", callback_data="vedit:0"),
