@@ -359,11 +359,12 @@ def report(db, kind, ref=None):
             pct = v/exp*100 if exp else 0
             bar = "█"*round(pct/10) + "░"*(10-round(pct/10))
             lines.append(f"{c}: {fmt_syp(v)} ({pct:.0f}%) {bar}")
-    # حسب الشخص
+    # حسب الشخص (الأسماء القديمة بالإنجليزي بتنعرض بالعربي وبتندمج)
     people = {}
     for r in rows:
         if r["kind"]=="expense":
-            people[r["person"]] = people.get(r["person"],0) + to_syp(r["amount"],r["currency"],r["rate"])
+            name = AR_NAMES.get(r["person"], r["person"])
+            people[name] = people.get(name,0) + to_syp(r["amount"],r["currency"],r["rate"])
     if len(people) > 1:
         lines += ["", "👥 مين صرف:"]
         for p,v in sorted(people.items(), key=lambda x:-x[1]):
@@ -543,3 +544,5 @@ def parse_multi(text, wallet=False):
                 rest = rest[len(w):].strip(" -،")
         out.append((kind, amount, currency, guess_category(rest, wallet), rest))
     return out
+
+AR_NAMES = {"Wael": "وائل", "wael": "وائل", "Abeer": "عبير", "abeer": "عبير", "Saly": "سالي"}
