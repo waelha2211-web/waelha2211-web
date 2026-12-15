@@ -4,7 +4,7 @@ from datetime import time
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ConversationHandler, ContextTypes, filters)
-from core import DB, report, parse_quick, parse_multi, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, AR_DIGITS, fmt_syp, fmt_usd, TZ, now
+from core import DB, report, parse_quick, parse_multi, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, AR_DIGITS, AR_NAMES, ar_name, fmt_syp, fmt_usd, TZ, now
 
 db = DB(os.getenv("DB_PATH", "finance.db"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").split(",") if x.strip()}
@@ -33,7 +33,8 @@ def is_daughter(update):
     return DAUGHTER_ID and update.effective_user.id == DAUGHTER_ID
 def person(update):
     u = update.effective_user
-    return NAMES.get(u.id, u.first_name or "؟")
+    name = NAMES.get(u.id, u.first_name or "؟")
+    return ar_name(name)
 async def guard(update):
     if allowed(update): return True
     await update.effective_message.reply_text("🔒 هالبوت خاص بالعائلة بس.")
@@ -416,7 +417,7 @@ async def quick_text(update, ctx):
 W_AMOUNT, W_CAT, W_NOTE = range(10, 13)
 def wallet_line(r):
     icon = "➕" if r["kind"] == "credit" else "💸"
-    return f"{icon} {fmt_syp(r['amount'])} {r['category']}" + (f" — {r['note']}" if r["note"] else "") + f" ({r['by_person']}، {r['created_at'][5:16].replace('T',' ')})"
+    return f"{icon} {fmt_syp(r['amount'])} {r['category']}" + (f" — {r['note']}" if r["note"] else "") + f" ({ar_name(r['by_person'])}، {r['created_at'][5:16].replace('T',' ')})"
 async def wallet_menu(update, ctx):
     if not await guard(update): return
     kb = InlineKeyboardMarkup([
