@@ -4,7 +4,7 @@ from datetime import time
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ConversationHandler, ContextTypes, filters)
-from core import DB, report, parse_quick, missed_reports, EXPENSE_CATS, INCOME_CATS, fmt_syp, fmt_usd, TZ, now
+from core import DB, report, parse_quick, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, fmt_syp, fmt_usd, TZ, now
 
 db = DB(os.getenv("DB_PATH", "finance.db"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").split(",") if x.strip()}
@@ -124,16 +124,23 @@ async def report_cmd(update, ctx, kind):
     await update.message.reply_text(report(db, kind), reply_markup=MENU)
 async def rate_cmd(update, ctx):
     if not await guard(update): return
+    if ctx.args and ctx.args[0].lower() == "auto":
+        db.set_setting("usd_rate_auto", "1")
+        await update_rate_job(ctx)
+        await update.message.reply_text(f"🔄 التحديث التلقائي شغال. سعر السوق هلأ: {db.rate:,.2f} ل.س جديدة/$", reply_markup=MENU)
+        return
     if ctx.args:
         try:
             db.set_setting("usd_rate", float(ctx.args[0].replace(",", "")))
-            await update.message.reply_text(f"✅ صار سعر الصرف: {db.rate:,.0f} ل.س/$", reply_markup=MENU)
+            db.set_setting("usd_rate_auto", "0")
+            await update.message.reply_text(f"✅ صار سعر الصرف: {db.rate:,.0f} ل.س/$ (يدوي — للتحديث التلقائي: /rate auto)", reply_markup=MENU)
             return
         except ValueError: pass
     await update.message.reply_text(
-        f"💱 سعر الصرف الحالي: {db.rate:,.0f} ل.س/$\n"
-        f"100$ = {fmt_syp(100*db.rate)}  •  1,000,000 ل.س = {fmt_usd(1000000/db.rate)}\n\n"
-        "لتحديثه اكتب: /rate 12500")
+        f"💱 سعر الصرف الحالي: {db.rate:,.2f} ل.س جديدة/$\n"
+        f"100$ = {fmt_syp(100*db.rate)}  •  10,000 ل.س = {fmt_usd(10000/db.rate)}\n"
+        f"{'🔄 بيتحدث تلقائياً من سعر السوق كل يوم' if db.get_setting('usd_rate_auto','1')=='1' else '✋ مضبوط يدوياً — /rate auto للتحديث التلقائي'}\n\n"
+        "لتعديله يدوياً اكتب مثلاً: /rate 158")
 async def budget_cmd(update, ctx):
     if not await guard(update): return
     if ctx.args:
@@ -199,6 +206,14 @@ async def monthly_job(ctx):
         from datetime import timedelta
         prev = now().date().replace(day=1) - timedelta(days=1)
         await send_report(ctx, "month", ref=prev, marker=f"{prev.year:04d}-{prev.month:02d}")
+async def update_rate_job(ctx):
+    """تحديث سعر الصرف من سعر السوق، ما لم يضبطه وائل يدوياً."""
+    if db.get_setting("usd_rate_auto", "1") != "1": return
+    import asyncio
+    rate = await asyncio.to_thread(fetch_street_rate)
+    if rate:
+        db.set_setting("usd_rate", rate)
+        db.set_setting("usd_rate_updated", now().isoformat())
 async def catch_up_reports(ctx):
     """الخدمة المجانية تنام عند الخمول، فقد يفوت موعد التقرير وهي نائمة.
     عند كل إقلاع نعوّض ما فات حديثاً، مرة واحدة فقط بفضل علامات الإرسال."""
@@ -240,6 +255,8 @@ def main():
     jq.run_daily(daily_job, time=time(21, 0, tzinfo=TZ))
     jq.run_daily(weekly_job, time=time(21, 5, tzinfo=TZ), days=(4,))  # الجمعة
     jq.run_daily(monthly_job, time=time(9, 0, tzinfo=TZ))
+    jq.run_daily(update_rate_job, time=time(8, 0, tzinfo=TZ))
+    jq.run_once(update_rate_job, when=3)
     jq.run_once(catch_up_reports, when=5)
     # على Render المجاني: Web Service + webhook (بينام عند الخمول وبيصحى على أول رسالة)
     # محلياً: polling
