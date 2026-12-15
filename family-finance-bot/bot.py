@@ -14,7 +14,7 @@ for part in os.getenv("NAMES", "").split(","):
         k, v = part.split(":", 1); NAMES[int(k)] = v
 
 DAUGHTER_ID = int(os.getenv("DAUGHTER_ID", "0") or 0)
-DAUGHTER_NAME = os.getenv("DAUGHTER_NAME", "سالى")
+DAUGHTER_NAME = os.getenv("DAUGHTER_NAME", "سالي")
 WALLET_CATS = ["🍞 أكل وشرب", "🚌 مواصلات", "📚 قرطاسية ودراسة", "👗 لبس", "🎁 هدايا", "✨ أخرى"]
 MENU = ReplyKeyboardMarkup(
     [["➕ دخل", "➖ مصروف"],
