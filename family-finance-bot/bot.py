@@ -35,7 +35,7 @@ async def start(update, ctx):
     await update.message.reply_text(
         f"أهلاً {person(update)} 👋\nأنا دفتر مصاريف العائلة 💰\n"
         "سجّل كل ليرة بتدخل وبتخرج، وأنا بحسب وببعت تقارير يومية وأسبوعية وشهرية.\n\n"
-        "✍️ إدخال سريع: اكتب «مصروف 50 ألف أكل خبز» أو «دخل 100 دولار راتب»\n"
+        "✍️ إدخال سريع: اكتب «مصروف 500 أكل خبز» أو «دخل 100 دولار راتب»\n"
         "أو استخدم الأزرار تحت 👇", reply_markup=MENU)
 
 async def help_cmd(update, ctx):
@@ -43,7 +43,7 @@ async def help_cmd(update, ctx):
     await update.message.reply_text(
         "❓ كيف بستخدم البوت؟\n\n"
         "• أزرار ➕ دخل / ➖ مصروف: خطوة خطوة (مبلغ ← عملة ← تصنيف ← ملاحظة)\n"
-        "• إدخال سريع برسالة وحدة: «صرفت 20000 مواصلات» / «قبضت 300 دولار»\n"
+        "• إدخال سريع برسالة وحدة: «صرفت 200 مواصلات» / «قبضت 300 دولار»\n"
         "• 💱 سعر الصرف: حدّث سعر الدولار، وكل التقارير بتحوّل تلقائياً\n"
         "• 🎯 الميزانية: حدّد ميزانية الشهر وبنبّهك عند 80%\n"
         "• ↩️ تراجع: بيحذف آخر حركة سجلتها إنت\n"
@@ -54,14 +54,14 @@ async def help_cmd(update, ctx):
 async def begin_add(update, ctx, kind):
     if not await guard(update): return ConversationHandler.END
     ctx.user_data["tx"] = {"kind": kind}
-    await update.message.reply_text("💵 قديش المبلغ؟ (اكتب الرقم بس، مثال: 50000 أو 100)")
+    await update.message.reply_text("💵 قديش المبلغ؟ (اكتب الرقم بس، مثال: 500 أو 100)")
     return AMOUNT
 async def got_amount(update, ctx):
     try:
         amount = float(update.message.text.replace(",", "").replace("٬", ""))
         assert amount > 0
     except Exception:
-        await update.message.reply_text("⚠️ اكتب رقم صحيح، مثال: 50000")
+        await update.message.reply_text("⚠️ اكتب رقم صحيح، مثال: 500")
         return AMOUNT
     ctx.user_data["tx"]["amount"] = amount
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🇸🇾 ليرة سورية", callback_data="cur:SYP"),
@@ -141,6 +141,26 @@ async def rate_cmd(update, ctx):
         f"100$ = {fmt_syp(100*db.rate)}  •  10,000 ل.س = {fmt_usd(10000/db.rate)}\n"
         f"{'🔄 بيتحدث تلقائياً من سعر السوق كل يوم' if db.get_setting('usd_rate_auto','1')=='1' else '✋ مضبوط يدوياً — /rate auto للتحديث التلقائي'}\n\n"
         "لتعديله يدوياً اكتب مثلاً: /rate 158")
+async def fix_old_cmd(update, ctx):
+    if not await guard(update): return
+    n = db.old_scale_count()
+    if not n:
+        await update.message.reply_text("✅ ما في حركات بالليرة القديمة، كلو مضبوط عالجديدة.", reply_markup=MENU)
+        return
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ إي، حوّلها", callback_data="fixold:yes"),
+                                InlineKeyboardButton("❌ لأ", callback_data="fixold:no")]])
+    await update.message.reply_text(
+        f"لقيت {n} حركة مسجلة بالليرة القديمة (الدولار حوالي 15,700).\n"
+        "أحوّلها للجديدة؟ المبلغ بينقسم على 100 (مثال: 50,000 قديمة ← 500 جديدة)، وحركات الدولار بتضل متل ما هي.",
+        reply_markup=kb)
+async def fix_old_cb(update, ctx):
+    q = update.callback_query; await q.answer()
+    if not allowed(update): return
+    if q.data == "fixold:yes":
+        n = db.convert_old_to_new()
+        await q.edit_message_text(f"✅ تحوّلت {n} حركة لليرة الجديدة. جرّب 📊 تقرير اليوم لتشوف الأرقام مضبوطة.")
+    else:
+        await q.edit_message_text("تمام، ما غيّرت شي 👍")
 async def budget_cmd(update, ctx):
     if not await guard(update): return
     if ctx.args:
@@ -238,6 +258,8 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("rate", rate_cmd))
+    app.add_handler(CommandHandler("fix_old", fix_old_cmd))
+    app.add_handler(CallbackQueryHandler(fix_old_cb, pattern="^fixold:"))
     app.add_handler(CommandHandler("budget", budget_cmd))
     app.add_handler(CommandHandler("undo", undo_cmd))
     app.add_handler(CommandHandler("export", export_cmd))

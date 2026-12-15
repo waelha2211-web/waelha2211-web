@@ -51,6 +51,21 @@ class DB:
         self.execute("INSERT INTO transactions(kind,amount,currency,category,note,person,user_id,rate,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                      (kind, amount, currency, category, note, person, user_id, self.rate, now().isoformat()))
         if not self.pg: self.conn.commit()
+    def old_scale_count(self):
+        cur = self.execute("SELECT COUNT(*) FROM transactions WHERE rate > 1000")
+        return cur.fetchone()[0]
+    def convert_old_to_new(self):
+        """حركات سُجّلت بالليرة القديمة (سعرها فوق 1000): المبلغ بالليرة والسعر ÷100.
+        حركات الدولار مبلغها ثابت وسعرها بس بيتحوّل. ترجع عدد الحركات المعدّلة."""
+        n = self.old_scale_count()
+        if not n: return 0
+        self.execute("UPDATE transactions SET amount = amount/100 WHERE rate > 1000 AND currency='SYP'")
+        self.execute("UPDATE transactions SET rate = rate/100 WHERE rate > 1000")
+        budget = float(self.get_setting("monthly_budget", "0") or 0)
+        if budget > 5000:
+            self.set_setting("monthly_budget", budget/100)
+        if not self.pg: self.conn.commit()
+        return n
     def delete_last(self, user_id):
         cur = self.execute("SELECT id,kind,amount,currency,category FROM transactions WHERE user_id=? ORDER BY id DESC LIMIT 1",(user_id,))
         row = cur.fetchone()
