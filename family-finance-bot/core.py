@@ -457,7 +457,7 @@ def parse_quick(text):
     for w in NUM_WORDS: rest = rest.replace(w,"")
     rest = rest.strip(" -،")
     cats = EXPENSE_CATS if kind=="expense" else INCOME_CATS
-    category = next((c for c in cats if c.split(" ",1)[1].split(" ")[0] in rest), "✨ أخرى")
+    category = next((c for c in cats if c.split(" ",1)[1].split(" ")[0] in rest), None) or guess_category(rest)
     note = rest
     return kind, amount, currency, category, note
 
