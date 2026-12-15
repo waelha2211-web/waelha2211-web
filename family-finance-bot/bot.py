@@ -696,6 +696,23 @@ async def send_report(ctx, kind, title=None, ref=None, marker=None):
         except Exception: pass
     if marker and (sent or not ALLOWED):
         db.set_setting(f"last_{kind}_report", marker)
+async def evening_reminder_job(ctx):
+    """تذكير خفيف 8:30 المسا إذا ما تسجل شي اليوم."""
+    from core import period_bounds
+    today = now().date().isoformat()
+    if db.get_setting("last_reminder") == today:
+        return
+    s, e, _ = period_bounds("day")
+    if db.rows_between(s, e):
+        return
+    sent = 0
+    for uid in ALLOWED:
+        try:
+            await ctx.bot.send_message(uid, "🌙 ما سجلنا أي حركة اليوم. في مصروف أو دخل نسيانينه؟ سجّلوه قبل تقرير الـ9 👇", reply_markup=MENU)
+            sent += 1
+        except Exception: pass
+    if sent or not ALLOWED:
+        db.set_setting("last_reminder", today)
 async def daily_job(ctx):
     await send_report(ctx, "day", marker=now().date().isoformat())
 async def weekly_job(ctx):
@@ -791,6 +808,7 @@ def main():
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, quick_text))
     jq = app.job_queue
     jq.run_daily(daily_job, time=time(21, 0, tzinfo=TZ))
+    jq.run_daily(evening_reminder_job, time=time(20, 30, tzinfo=TZ))
     jq.run_daily(weekly_job, time=time(21, 5, tzinfo=TZ), days=(4,))  # الجمعة
     jq.run_daily(monthly_job, time=time(9, 0, tzinfo=TZ))
     jq.run_daily(update_rate_job, time=time(8, 0, tzinfo=TZ))
