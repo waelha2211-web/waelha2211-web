@@ -1,11 +1,24 @@
 """بوت مصاريف العائلة 💰 — وائل وزوجته، ليرة سورية ودولار."""
 import os, csv, io
 from datetime import time
-from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, KeyboardButton,
+                    BotCommand, BotCommandScopeChat)
+from telegram import InlineKeyboardButton as _IKB
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ConversationHandler, ContextTypes, filters)
 from core import DB, report, parse_quick, parse_multi, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, AR_DIGITS, AR_NAMES, ar_name, fmt_syp, fmt_usd, TZ, now
 
+def InlineKeyboardButton(text, callback_data=None, style=None, **kw):
+    """زر ملوّن تلقائياً: تأكيد أخضر، حذف/إلغاء أحمر، والباقي أزرق."""
+    if style is None:
+        t = str(text)
+        if t.startswith(("✅", "➕", "💰", "🐷")) or "سجّلها" in t:
+            style = "success"
+        elif t.startswith(("🗑", "❌", "↩️")) or "حذف" in t or "إلغاء" in t:
+            style = "danger"
+        else:
+            style = "primary"
+    return _IKB(text, callback_data=callback_data, style=style, **kw)
 db = DB(os.getenv("DB_PATH", "finance.db"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").split(",") if x.strip()}
 NAMES = {}  # user_id -> الاسم المعروض، من متغير NAMES=123:وائل,456:زوجتي
@@ -16,15 +29,18 @@ for part in os.getenv("NAMES", "").split(","):
 DAUGHTER_ID = int(os.getenv("DAUGHTER_ID", "0") or 0)
 DAUGHTER_NAME = os.getenv("DAUGHTER_NAME", "سالي")
 WALLET_CATS = ["🍞 أكل وشرب", "🚌 مواصلات", "📚 قرطاسية ودراسة", "👗 لبس", "🎁 هدايا", "✨ أخرى"]
+def _kb(text, style=None):
+    return KeyboardButton(text, style=style)
 MENU = ReplyKeyboardMarkup(
-    [["➕ دخل", "➖ مصروف"],
-     ["📊 تقرير اليوم", "📅 تقرير الأسبوع", "🗓 تقرير الشهر"],
-     ["💱 سعر الصرف", "🎯 الميزانية", "↩️ تراجع"],
-     ["🧾 الحركات", "📤 تصدير Excel", "❓ مساعدة"],
-     [f"👧 محفظة {DAUGHTER_NAME}", "🔁 المتكررة", "🐷 الادخار"]], resize_keyboard=True)
+    [[_kb("➕ دخل", "success"), _kb("➖ مصروف", "danger")],
+     [_kb("📊 تقرير اليوم", "primary"), _kb("📅 تقرير الأسبوع", "primary"), _kb("🗓 تقرير الشهر", "primary")],
+     [_kb("💱 سعر الصرف", "primary"), _kb("🎯 الميزانية", "primary"), _kb("↩️ تراجع", "danger")],
+     [_kb("🧾 الحركات", "primary"), _kb("📤 تصدير Excel", "success"), _kb("❓ مساعدة")],
+     [_kb(f"👧 محفظة {DAUGHTER_NAME}", "success"), _kb("🔁 المتكررة", "primary"), _kb("🐷 الادخار", "success")]],
+    resize_keyboard=True)
 DAUGHTER_MENU = ReplyKeyboardMarkup(
-    [["💸 صرفت", "👛 رصيدي وحركاتي"],
-     ["↩️ تراجع", "❓ مساعدة"]], resize_keyboard=True)
+    [[_kb("💸 صرفت", "primary"), _kb("👛 رصيدي وحركاتي", "success")],
+     [_kb("↩️ تراجع", "danger"), _kb("❓ مساعدة")]], resize_keyboard=True)
 AMOUNT, CURRENCY, CATEGORY, NOTE = range(4)
 
 def allowed(update):
@@ -977,8 +993,30 @@ async def catch_up_reports(ctx):
         if not db.get_setting(f"last_{kind}_report"):
             db.set_setting(f"last_{kind}_report", "init")
 
+async def setup_commands(app):
+    """قائمة الأوامر اللي بتطلع عند كتابة / بالمحادثة."""
+    await app.bot.set_my_commands([
+        BotCommand("start", "🏠 القائمة الرئيسية"),
+        BotCommand("list", "🧾 آخر الحركات (تعديل/حذف)"),
+        BotCommand("rate", "💱 سعر الصرف"),
+        BotCommand("budget", "🎯 الميزانية الشهرية"),
+        BotCommand("export", "📤 تصدير Excel"),
+        BotCommand("undo", "↩️ تراجع عن آخر حركة"),
+        BotCommand("cancel", "❌ إلغاء الخطوة الحالية"),
+        BotCommand("help", "❓ مساعدة"),
+        BotCommand("myid", "🆔 رقم حسابي"),
+    ])
+    if DAUGHTER_ID:
+        try:
+            await app.bot.set_my_commands([
+                BotCommand("start", "👛 محفظتي ورصيدي"),
+                BotCommand("cancel", "❌ إلغاء الخطوة الحالية"),
+                BotCommand("help", "❓ مساعدة"),
+            ], scope=BotCommandScopeChat(DAUGHTER_ID))
+        except Exception:
+            pass
 def main():
-    app = Application.builder().token(os.environ["BOT_TOKEN"]).build()
+    app = Application.builder().token(os.environ["BOT_TOKEN"]).post_init(setup_commands).build()
     conv = ConversationHandler(
         entry_points=[MessageHandler(filters.Regex("^➕ دخل$"), lambda u, c: begin_add(u, c, "income")),
                       MessageHandler(filters.Regex("^➖ مصروف$"), lambda u, c: begin_add(u, c, "expense"))],
