@@ -13,15 +13,24 @@ for part in os.getenv("NAMES", "").split(","):
     if ":" in part:
         k, v = part.split(":", 1); NAMES[int(k)] = v
 
+DAUGHTER_ID = int(os.getenv("DAUGHTER_ID", "0") or 0)
+DAUGHTER_NAME = os.getenv("DAUGHTER_NAME", "سالى")
+WALLET_CATS = ["🍞 أكل وشرب", "🚌 مواصلات", "📚 قرطاسية ودراسة", "👗 لبس", "🎁 هدايا", "✨ أخرى"]
 MENU = ReplyKeyboardMarkup(
     [["➕ دخل", "➖ مصروف"],
      ["📊 تقرير اليوم", "📅 تقرير الأسبوع", "🗓 تقرير الشهر"],
      ["💱 سعر الصرف", "🎯 الميزانية", "↩️ تراجع"],
-     ["🧾 الحركات", "📤 تصدير Excel", "❓ مساعدة"]], resize_keyboard=True)
+     ["🧾 الحركات", "📤 تصدير Excel", "❓ مساعدة"],
+     [f"👧 محفظة {DAUGHTER_NAME}"]], resize_keyboard=True)
+DAUGHTER_MENU = ReplyKeyboardMarkup(
+    [["💸 صرفت", "👛 رصيدي وحركاتي"],
+     ["↩️ تراجع", "❓ مساعدة"]], resize_keyboard=True)
 AMOUNT, CURRENCY, CATEGORY, NOTE = range(4)
 
 def allowed(update):
     return not ALLOWED or update.effective_user.id in ALLOWED
+def is_daughter(update):
+    return DAUGHTER_ID and update.effective_user.id == DAUGHTER_ID
 def person(update):
     u = update.effective_user
     return NAMES.get(u.id, u.first_name or "؟")
@@ -30,7 +39,15 @@ async def guard(update):
     await update.effective_message.reply_text("🔒 هالبوت خاص بالعائلة بس.")
     return False
 
+async def myid_cmd(update, ctx):
+    await update.message.reply_text(f"رقم حسابك التيليغرام: {update.effective_user.id}")
 async def start(update, ctx):
+    if is_daughter(update):
+        await update.message.reply_text(
+            f"أهلاً {DAUGHTER_NAME} 👋\nهي محفظة مصروفك 👛\n"
+            f"رصيدك هلأ: {fmt_syp(db.wallet_balance())}\n"
+            "لما تصرفي سجّلي من زر 💸 صرفت، وأنا بحسبلك كم باقي معك.", reply_markup=DAUGHTER_MENU)
+        return
     if not await guard(update): return
     await update.message.reply_text(
         f"أهلاً {person(update)} 👋\nأنا دفتر مصاريف العائلة 💰\n"
@@ -39,6 +56,15 @@ async def start(update, ctx):
         "أو استخدم الأزرار تحت 👇", reply_markup=MENU)
 
 async def help_cmd(update, ctx):
+    if is_daughter(update):
+        await update.message.reply_text(
+            "❓ كيف بستخدم محفظتي؟\n\n"
+            "• 💸 صرفت: سجّلي أي مبلغ صرفتيه (مبلغ ← تصنيف ← ملاحظة)\n"
+            "• 👛 رصيدي وحركاتي: كم باقي معك وآخر حركاتك\n"
+            "• ↩️ تراجع: بيحذف آخر صرف سجلتيه\n"
+            "• لما أهلك يعطوك مصروف بيوصلك تنبيه وبينضاف لرصيدك تلقائياً 🎉",
+            reply_markup=DAUGHTER_MENU)
+        return
     if not await guard(update): return
     await update.message.reply_text(
         "❓ كيف بستخدم البوت؟\n\n"
@@ -48,6 +74,7 @@ async def help_cmd(update, ctx):
         "• 🎯 الميزانية: حدّد ميزانية الشهر وبنبّهك عند 80%\n"
         "• 🧾 الحركات: آخر 10 حركات، فيك تعدّل مبلغ أي وحدة أو تحذفها (مكررة/بالغلط)\n"
         "• ↩️ تراجع: بيحذف آخر حركة سجلتها إنت\n"
+        "• 👧 محفظة البنت: عطيها مصروف (بينحسب مصروف عائلة مرة وحدة وبينضاف لرصيدها)، وصرفها بينقص رصيدها بس بدون ما يأثر على حساباتكم\n"
         "• التقارير التلقائية: كل يوم 9 المسا، وكل جمعة، وأول كل شهر — بتوصلك إنت وزوجتك 📬",
         reply_markup=MENU)
 
@@ -282,6 +309,8 @@ async def export_cmd(update, ctx):
                                         caption="📤 حركات هالشهر (بيفتح بـ Excel)")
 
 async def quick_text(update, ctx):
+    if is_daughter(update):
+        await update.message.reply_text("استخدمي الأزرار تحت 👇", reply_markup=DAUGHTER_MENU); return
     if not await guard(update): return
     if await edit_amount_text(update, ctx): return
     parsed = parse_quick(update.message.text)
@@ -291,10 +320,126 @@ async def quick_text(update, ctx):
     else:
         await update.message.reply_text("🤔 ما فهمت عليك. جرّب: «مصروف 500 أكل» أو استخدم الأزرار 👇", reply_markup=MENU)
 
+
+# ---------- محفظة مصروف البنت ----------
+W_AMOUNT, W_CAT, W_NOTE = range(10, 13)
+def wallet_line(r):
+    icon = "➕" if r["kind"] == "credit" else "💸"
+    return f"{icon} {fmt_syp(r['amount'])} {r['category']}" + (f" — {r['note']}" if r["note"] else "") + f" ({r['by_person']}، {r['created_at'][5:16].replace('T',' ')})"
+async def wallet_menu(update, ctx):
+    if not await guard(update): return
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(f"➕ عطيت {DAUGHTER_NAME} مصروف", callback_data="wtop:0")],
+        [InlineKeyboardButton("💸 سجّل صرف عنها", callback_data="wspend:0")],
+        [InlineKeyboardButton("👛 رصيدها وحركاتها", callback_data="wlist:0")]])
+    await update.message.reply_text(
+        f"👧 محفظة {DAUGHTER_NAME}\nرصيدها هلأ: {fmt_syp(db.wallet_balance())}", reply_markup=kb)
+async def wallet_list_text():
+    from core import period_bounds
+    s, e, _ = period_bounds("month")
+    spent = db.wallet_spent_between(s, e)
+    lines = [f"👛 محفظة {DAUGHTER_NAME}",
+             f"💰 الباقي معها: {fmt_syp(db.wallet_balance())}",
+             f"💸 صرفت هالشهر: {fmt_syp(spent)}", ""]
+    rows = db.wallet_recent(10)
+    lines += [wallet_line(r) for r in rows] if rows else ["ما في حركات بعد 🤷"]
+    return "\n".join(lines)
+async def wallet_list_cmd(update, ctx):
+    if not (allowed(update) or is_daughter(update)):
+        await update.message.reply_text("🔒 هالبوت خاص بالعائلة بس."); return
+    await update.message.reply_text(await wallet_list_text(),
+        reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU)
+async def wallet_begin(update, ctx, mode):
+    ctx.user_data["wallet"] = {"mode": mode}
+    q = update.callback_query
+    text = (f"💵 قديش عطيت {DAUGHTER_NAME}؟ (بالليرة الجديدة، مثال: 200)" if mode == "topup"
+            else "💵 قديش صرفت؟ (بالليرة الجديدة، مثال: 50)")
+    if q:
+        await q.answer(); await q.edit_message_text(text)
+    else:
+        await update.message.reply_text(text)
+    return W_AMOUNT
+async def wallet_amount(update, ctx):
+    try:
+        amount = float(update.message.text.replace(",", "").replace("٬", ""))
+        assert amount > 0
+    except Exception:
+        await update.message.reply_text("⚠️ اكتب رقم صحيح، مثال: 200")
+        return W_AMOUNT
+    ctx.user_data["wallet"]["amount"] = amount
+    if ctx.user_data["wallet"]["mode"] == "topup":
+        ctx.user_data["wallet"]["category"] = "👧 مصروف"
+        await update.message.reply_text("📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
+        return W_NOTE
+    rows = [[InlineKeyboardButton(c, callback_data=f"wcat:{c}")] for c in WALLET_CATS]
+    await update.message.reply_text("على شو صرفت؟", reply_markup=InlineKeyboardMarkup(rows))
+    return W_CAT
+async def wallet_cat(update, ctx):
+    q = update.callback_query; await q.answer()
+    ctx.user_data["wallet"]["category"] = q.data.split(":", 1)[1]
+    await q.edit_message_text("📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
+    return W_NOTE
+async def wallet_note(update, ctx):
+    w = ctx.user_data.pop("wallet")
+    note = "" if update.message.text.strip() == "-" else update.message.text.strip()
+    amount, category = w["amount"], w["category"]
+    menu = DAUGHTER_MENU if is_daughter(update) else MENU
+    if w["mode"] == "topup":
+        db.add("expense", amount, "SYP", f"👧 مصروف {DAUGHTER_NAME}", note, person(update), update.effective_user.id)
+        db.wallet_add("credit", amount, category, note, person(update), update.effective_user.id)
+        await update.message.reply_text(
+            f"✅ عطيت {DAUGHTER_NAME} {fmt_syp(amount)} — تسجّل مصروف عائلة وانضاف لمحفظتها\n"
+            f"👛 صار رصيدها: {fmt_syp(db.wallet_balance())}", reply_markup=MENU)
+        for uid in ALLOWED:
+            if uid != update.effective_user.id:
+                try: await ctx.bot.send_message(uid, f"🔔 {person(update)} عطى {DAUGHTER_NAME} مصروف {fmt_syp(amount)}" + (f" — {note}" if note else ""))
+                except Exception: pass
+        if DAUGHTER_ID:
+            try: await ctx.bot.send_message(DAUGHTER_ID, f"🎉 وصلك مصروف {fmt_syp(amount)} من {person(update)}! صار رصيدك {fmt_syp(db.wallet_balance())}")
+            except Exception: pass
+    else:
+        db.wallet_add("debit", amount, category, note, person(update), update.effective_user.id)
+        bal = db.wallet_balance()
+        warn = "\n⚠️ صار الرصيد بالسالب، يعني صرفت أكتر من مصروفها!" if bal < 0 else ""
+        await update.message.reply_text(
+            f"✅ تسجّل صرف {fmt_syp(amount)} {category}" + (f" — {note}" if note else "") +
+            f"\n👛 باقي مع {DAUGHTER_NAME}: {fmt_syp(bal)}{warn}", reply_markup=menu)
+        if is_daughter(update):
+            for uid in ALLOWED:
+                try: await ctx.bot.send_message(uid, f"💸 {DAUGHTER_NAME} صرفت {fmt_syp(amount)} {category}" + (f" — {note}" if note else "") + f"\n👛 باقي معها: {fmt_syp(bal)}")
+                except Exception: pass
+    return ConversationHandler.END
+async def wallet_cb(update, ctx):
+    q = update.callback_query
+    action = q.data.split(":")[0]
+    if action == "wlist":
+        await q.answer()
+        if allowed(update): await q.edit_message_text(await wallet_list_text())
+        return ConversationHandler.END
+    if not allowed(update):
+        await q.answer("🔒", show_alert=True); return ConversationHandler.END
+    return await wallet_begin(update, ctx, "topup" if action == "wtop" else "spend")
+async def daughter_spend_begin(update, ctx):
+    if not is_daughter(update): return ConversationHandler.END
+    return await wallet_begin(update, ctx, "spend")
+async def daughter_undo(update, ctx):
+    if not is_daughter(update): return
+    gone = db.wallet_delete_last(update.effective_user.id)
+    if gone:
+        await update.message.reply_text(
+            f"↩️ انحذف آخر صرف: {fmt_syp(gone['amount'])} {gone['category']}\n👛 صار رصيدك: {fmt_syp(db.wallet_balance())}",
+            reply_markup=DAUGHTER_MENU)
+    else:
+        await update.message.reply_text("ما في صرف مسجل إلك لأتراجع عنه 🤷", reply_markup=DAUGHTER_MENU)
+
 # ---------- التقارير التلقائية ----------
 TITLES = {"day": "🌙 تقرير اليوم", "week": "📅 تقرير الأسبوع", "month": "🗓 تقرير الشهر الماضي"}
 async def send_report(ctx, kind, title=None, ref=None, marker=None):
     text = f"{title or TITLES[kind]}\n\n" + report(db, kind, ref)
+    if DAUGHTER_ID and db.wallet_recent(1):
+        from core import period_bounds
+        ms, me, _ = period_bounds("month")
+        text += f"\n\n👧 محفظة {DAUGHTER_NAME}: باقي {fmt_syp(db.wallet_balance())} (صرفت هالشهر {fmt_syp(db.wallet_spent_between(ms, me))})"
     sent = 0
     for uid in ALLOWED:
         try:
@@ -340,7 +485,16 @@ def main():
                 CATEGORY: [CallbackQueryHandler(got_category, pattern="^cat:")],
                 NOTE: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_note)]},
         fallbacks=[CommandHandler("cancel", cancel)])
+    wconv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(wallet_cb, pattern="^(wtop|wspend|wlist):"),
+                      MessageHandler(filters.Regex("^💸 صرفت$"), daughter_spend_begin)],
+        states={W_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_amount)],
+                W_CAT: [CallbackQueryHandler(wallet_cat, pattern="^wcat:")],
+                W_NOTE: [MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_note)]},
+        fallbacks=[CommandHandler("cancel", cancel)])
+    app.add_handler(wconv)
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("myid", myid_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("rate", rate_cmd))
     app.add_handler(CommandHandler("fix_old", fix_old_cmd))
@@ -357,10 +511,12 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^🗓 تقرير الشهر$"), lambda u, c: report_cmd(u, c, "month")))
     app.add_handler(MessageHandler(filters.Regex("^💱 سعر الصرف$"), rate_cmd))
     app.add_handler(MessageHandler(filters.Regex("^🎯 الميزانية$"), budget_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^↩️ تراجع$"), undo_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^↩️ تراجع$"), lambda u, c: daughter_undo(u, c) if is_daughter(u) else undo_cmd(u, c)))
     app.add_handler(MessageHandler(filters.Regex("^🧾 الحركات$"), list_cmd))
     app.add_handler(MessageHandler(filters.Regex("^📤 تصدير Excel$"), export_cmd))
     app.add_handler(MessageHandler(filters.Regex("^❓ مساعدة$"), help_cmd))
+    app.add_handler(MessageHandler(filters.Regex(f"^👧 محفظة {DAUGHTER_NAME}$"), wallet_menu))
+    app.add_handler(MessageHandler(filters.Regex("^👛 رصيدي وحركاتي$"), wallet_list_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, quick_text))
     jq = app.job_queue
     jq.run_daily(daily_job, time=time(21, 0, tzinfo=TZ))

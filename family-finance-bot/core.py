@@ -35,6 +35,9 @@ class DB:
             id {idcol}, kind TEXT, amount REAL, currency TEXT, category TEXT,
             note TEXT, person TEXT, user_id BIGINT, rate REAL, created_at TEXT)""")
         self.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
+        self.execute(f"""CREATE TABLE IF NOT EXISTS wallet(
+            id {idcol}, kind TEXT, amount REAL, category TEXT,
+            note TEXT, by_person TEXT, user_id BIGINT, created_at TEXT)""")
         if not self.pg: self.conn.commit()
     def migrate_to(self, new_url):
         """ينسخ كل الحركات والإعدادات لقاعدة جديدة فارغة. يرفض إذا الوجهة فيها حركات."""
@@ -51,6 +54,31 @@ class DB:
         if not dst.pg: dst.conn.commit()
         check = dst.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
         return {"transactions": len(rows), "settings": len(settings), "verified": check}
+    # ---- محفظة مصروف البنت (بالليرة الجديدة، منفصلة عن حسابات العائلة) ----
+    def wallet_add(self, kind, amount, category, note, by_person, user_id):
+        self.execute("INSERT INTO wallet(kind,amount,category,note,by_person,user_id,created_at) VALUES(?,?,?,?,?,?,?)",
+                     (kind, amount, category, note, by_person, user_id, now().isoformat()))
+        if not self.pg: self.conn.commit()
+    def wallet_balance(self):
+        cur = self.execute("SELECT COALESCE(SUM(CASE WHEN kind='credit' THEN amount ELSE -amount END),0) FROM wallet")
+        return cur.fetchone()[0]
+    def wallet_recent(self, n=10):
+        cur = self.execute("SELECT * FROM wallet ORDER BY id DESC LIMIT ?", (n,))
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, r)) if self.pg else dict(r) for r in cur.fetchall()]
+    def wallet_spent_between(self, start, end):
+        cur = self.execute("SELECT COALESCE(SUM(amount),0) FROM wallet WHERE kind='debit' AND created_at>=? AND created_at<?",
+                           (start.isoformat(), end.isoformat()))
+        return cur.fetchone()[0]
+    def wallet_delete_last(self, user_id):
+        cur = self.execute("SELECT * FROM wallet WHERE user_id=? AND kind='debit' ORDER BY id DESC LIMIT 1", (user_id,))
+        row = cur.fetchone()
+        if not row: return None
+        cols = [d[0] for d in cur.description]
+        r = dict(zip(cols, row)) if self.pg else dict(row)
+        self.execute("DELETE FROM wallet WHERE id=?", (r["id"],))
+        if not self.pg: self.conn.commit()
+        return r
     def get_setting(self, key, default=None):
         cur = self.execute("SELECT value FROM settings WHERE key=?", (key,))
         row = cur.fetchone()
