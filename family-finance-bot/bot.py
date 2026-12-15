@@ -680,13 +680,16 @@ async def goal_amount(update, ctx):
     return ConversationHandler.END
 
 
-# ---------- التسجيل الصوتي (Groq Whisper) ----------
-def transcribe_voice(data: bytes) -> str:
-    """تفريغ رسالة صوتية عبر Groq Whisper. يحتاج GROQ_API_KEY بمتغيرات Render."""
+# ---------- التسجيل الصوتي (Groq Whisper، وCloudflare Whisper احتياطياً) ----------
+def voice_configured() -> bool:
+    return bool(os.getenv("GROQ_API_KEY") or
+                (os.getenv("CLOUDFLARE_ACCOUNT_ID") and os.getenv("CLOUDFLARE_API_TOKEN")))
+
+def _transcribe_groq(data: bytes) -> str:
     import json, urllib.request, uuid
     key = os.getenv("GROQ_API_KEY", "")
     if not key:
-        raise RuntimeError("no_key")
+        raise RuntimeError("no_groq_key")
     boundary = uuid.uuid4().hex
     body = b""
     for name, value in [("model", "whisper-large-v3-turbo"), ("language", "ar"), ("response_format", "json")]:
@@ -697,11 +700,50 @@ def transcribe_voice(data: bytes) -> str:
         headers={"Authorization": f"Bearer {key}", "Content-Type": f"multipart/form-data; boundary={boundary}"})
     with urllib.request.urlopen(req, timeout=60) as r:
         return json.loads(r.read()).get("text", "").strip()
+
+def _transcribe_cloudflare(data: bytes) -> str:
+    """تفريغ عبر Cloudflare Workers AI ‏(@cf/openai/whisper-large-v3-turbo).
+    يحتاج CLOUDFLARE_ACCOUNT_ID وCLOUDFLARE_API_TOKEN بمتغيرات Render."""
+    import base64, json, urllib.request
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
+    token = os.getenv("CLOUDFLARE_API_TOKEN", "")
+    if not (account_id and token):
+        raise RuntimeError("no_cloudflare_credentials")
+    payload = json.dumps({
+        "audio": base64.b64encode(data).decode(),
+        "task": "transcribe",
+        "language": "ar",
+    }).encode()
+    req = urllib.request.Request(
+        f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/openai/whisper-large-v3-turbo",
+        data=payload,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        body = json.loads(r.read())
+    result = body.get("result") or {}
+    return (result.get("text") or "").strip()
+
+def transcribe_voice(data: bytes) -> str:
+    """Groq أولاً إذا وُجد مفتاحه، وCloudflare احتياطياً عند غيابه أو فشله."""
+    errors = []
+    if os.getenv("GROQ_API_KEY"):
+        try:
+            return _transcribe_groq(data)
+        except Exception as e:
+            errors.append(e)
+    if os.getenv("CLOUDFLARE_ACCOUNT_ID") and os.getenv("CLOUDFLARE_API_TOKEN"):
+        return _transcribe_cloudflare(data)
+    if errors:
+        raise errors[0]
+    raise RuntimeError("no_voice_provider")
+
 async def voice_handler(update, ctx):
     if not (allowed(update) or is_daughter(update)):
         await update.message.reply_text("🔒 هالبوت خاص بالعائلة بس."); return
-    if not os.getenv("GROQ_API_KEY"):
-        await update.message.reply_text("🎙 التسجيل الصوتي لسا مو مفعّل: لازم ينضاف GROQ_API_KEY بمتغيرات Render.")
+    if not voice_configured():
+        await update.message.reply_text(
+            "🎙 التسجيل الصوتي لسا مو مفعّل: لازم ينضاف GROQ_API_KEY، "
+            "أو CLOUDFLARE_ACCOUNT_ID وCLOUDFLARE_API_TOKEN، بمتغيرات Render.")
         return
     await update.message.reply_text("🎙 عم اسمعك...")
     try:
