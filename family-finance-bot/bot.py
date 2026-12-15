@@ -35,12 +35,12 @@ MENU = ReplyKeyboardMarkup(
     [[_kb("➕ دخل", "success"), _kb("➖ مصروف", "danger")],
      [_kb("📊 تقرير اليوم", "primary"), _kb("📅 تقرير الأسبوع", "primary"), _kb("🗓 تقرير الشهر", "primary")],
      [_kb("💱 سعر الصرف", "primary"), _kb("🎯 الميزانية", "primary"), _kb("↩️ تراجع", "danger")],
-     [_kb("🧾 الحركات", "primary"), _kb("📤 تصدير Excel", "success"), _kb("❓ مساعدة")],
+     [_kb("🧾 الحركات", "primary"), _kb("📤 تصدير Excel", "success"), _kb("❓ مساعدة", "primary")],
      [_kb(f"👧 محفظة {DAUGHTER_NAME}", "success"), _kb("🔁 المتكررة", "primary"), _kb("🐷 الادخار", "success")]],
     resize_keyboard=True)
 DAUGHTER_MENU = ReplyKeyboardMarkup(
     [[_kb("💸 صرفت", "primary"), _kb("👛 رصيدي وحركاتي", "success")],
-     [_kb("↩️ تراجع", "danger"), _kb("❓ مساعدة")]], resize_keyboard=True)
+     [_kb("↩️ تراجع", "danger"), _kb("❓ مساعدة", "primary")]], resize_keyboard=True)
 AMOUNT, CURRENCY, CATEGORY, NOTE = range(4)
 
 def allowed(update):
@@ -93,6 +93,10 @@ async def help_cmd(update, ctx):
         "• ↩️ تراجع: بيحذف آخر حركة سجلتها إنت\n"
         "• 👧 محفظة البنت: عطيها مصروف (بينحسب مصروف عائلة مرة وحدة وبينضاف لرصيدها)، وصرفها بينقص رصيدها بس بدون ما يأثر على حساباتكم، ومن «رصيدها وحركاتها» فيك تحذف أي حركة محفظة غلط وبينسحب معها مصروف العائلة المرتبط\n"
         "• 🎙 التسجيل الصوتي: ابعت رسالة صوتية «صرفت 200 مواصلات» وبأكد معك قبل التسجيل\n"
+        "• 📝 عدة أسطر برسالة وحدة: كل سطر حركة، مثل «١٠٠ مواصلات» بسطر و«١٥٠ تصوير» بسطر تاني\n"
+        "• 🔁 المتكررة: إيجار واشتراكات وأقساط بتنبيه قبل الاستحقاق بيومين وتسجيل بكبسة\n"
+        "• 🐷 الادخار: أهداف وحصالة بشريط تقدم\n"
+        "• اكتب / لتطلعلك قائمة الأوامر كلها\n"
         "• التقارير التلقائية: كل يوم 9 المسا، وكل جمعة، وأول كل شهر — بتوصلك إنت وزوجتك 📬",
         reply_markup=MENU)
 
@@ -141,8 +145,14 @@ async def start_reset(update, ctx):
     await start(update, ctx)
     return ConversationHandler.END
 async def cancel(update, ctx):
-    ctx.user_data.pop("tx", None)
-    await update.message.reply_text("انلغت العملية 👍", reply_markup=MENU)
+    for k in ("tx", "wallet", "rec", "goal"):
+        ctx.user_data.pop(k, None)
+    if is_daughter(update):
+        await update.message.reply_text("انلغت العملية 👍", reply_markup=DAUGHTER_MENU)
+    elif allowed(update):
+        await update.message.reply_text("انلغت العملية 👍", reply_markup=MENU)
+    else:
+        await update.message.reply_text("🔒 هالبوت خاص بالعائلة بس.")
     return ConversationHandler.END
 
 async def save_and_confirm(update, ctx, kind, amount, currency, category, note):
@@ -997,6 +1007,12 @@ async def setup_commands(app):
     """قائمة الأوامر اللي بتطلع عند كتابة / بالمحادثة."""
     await app.bot.set_my_commands([
         BotCommand("start", "🏠 القائمة الرئيسية"),
+        BotCommand("today", "📊 تقرير اليوم"),
+        BotCommand("week", "📅 تقرير الأسبوع"),
+        BotCommand("month", "🗓 تقرير الشهر"),
+        BotCommand("wallet", f"👧 محفظة {DAUGHTER_NAME}"),
+        BotCommand("recurring", "🔁 المتكررة"),
+        BotCommand("savings", "🐷 الادخار"),
         BotCommand("list", "🧾 آخر الحركات (تعديل/حذف)"),
         BotCommand("rate", "💱 سعر الصرف"),
         BotCommand("budget", "🎯 الميزانية الشهرية"),
@@ -1010,6 +1026,7 @@ async def setup_commands(app):
         try:
             await app.bot.set_my_commands([
                 BotCommand("start", "👛 محفظتي ورصيدي"),
+                BotCommand("wallet", "👛 رصيدي وحركاتي"),
                 BotCommand("cancel", "❌ إلغاء الخطوة الحالية"),
                 BotCommand("help", "❓ مساعدة"),
             ], scope=BotCommandScopeChat(DAUGHTER_ID))
@@ -1068,6 +1085,13 @@ def main():
     app.add_handler(CallbackQueryHandler(wallet_delete_cb, pattern="^wdel(ok|cancel)?:[0-9]+$"))
     app.add_handler(CommandHandler("export", export_cmd))
     app.add_handler(conv)
+    app.add_handler(CommandHandler("cancel", cancel))
+    app.add_handler(CommandHandler("today", lambda u, c: report_cmd(u, c, "day")))
+    app.add_handler(CommandHandler("week", lambda u, c: report_cmd(u, c, "week")))
+    app.add_handler(CommandHandler("month", lambda u, c: report_cmd(u, c, "month")))
+    app.add_handler(CommandHandler("wallet", lambda u, c: wallet_list_cmd(u, c) if is_daughter(u) else wallet_menu(u, c)))
+    app.add_handler(CommandHandler("recurring", recurring_menu))
+    app.add_handler(CommandHandler("savings", goals_menu))
     app.add_handler(MessageHandler(filters.Regex("^📊 تقرير اليوم$"), lambda u, c: report_cmd(u, c, "day")))
     app.add_handler(MessageHandler(filters.Regex("^📅 تقرير الأسبوع$"), lambda u, c: report_cmd(u, c, "week")))
     app.add_handler(MessageHandler(filters.Regex("^🗓 تقرير الشهر$"), lambda u, c: report_cmd(u, c, "month")))
