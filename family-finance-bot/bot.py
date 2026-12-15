@@ -74,7 +74,7 @@ async def help_cmd(update, ctx):
         "• 🎯 الميزانية: حدّد ميزانية الشهر وبنبّهك عند 80%\n"
         "• 🧾 الحركات: آخر 10 حركات، فيك تعدّل مبلغ أي وحدة أو تحذفها (مكررة/بالغلط)\n"
         "• ↩️ تراجع: بيحذف آخر حركة سجلتها إنت\n"
-        "• 👧 محفظة البنت: عطيها مصروف (بينحسب مصروف عائلة مرة وحدة وبينضاف لرصيدها)، وصرفها بينقص رصيدها بس بدون ما يأثر على حساباتكم\n"
+        "• 👧 محفظة البنت: عطيها مصروف (بينحسب مصروف عائلة مرة وحدة وبينضاف لرصيدها)، وصرفها بينقص رصيدها بس بدون ما يأثر على حساباتكم، ومن «رصيدها وحركاتها» فيك تحذف أي حركة محفظة غلط وبينسحب معها مصروف العائلة المرتبط\n"
         "• التقارير التلقائية: كل يوم 9 المسا، وكل جمعة، وأول كل شهر — بتوصلك إنت وزوجتك 📬",
         reply_markup=MENU)
 
@@ -342,13 +342,45 @@ async def wallet_list_text():
              f"💰 الباقي معها: {fmt_syp(db.wallet_balance())}",
              f"💸 صرفت هالشهر: {fmt_syp(spent)}", ""]
     rows = db.wallet_recent(10)
-    lines += [wallet_line(r) for r in rows] if rows else ["ما في حركات بعد 🤷"]
+    lines += [f"{i}. {wallet_line(r)}" for i, r in enumerate(rows, 1)] if rows else ["ما في حركات بعد 🤷"]
     return "\n".join(lines)
+def wallet_delete_kb():
+    rows = db.wallet_recent(10)
+    if not rows: return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(f"🗑 حذف {i}", callback_data=f"wdel:{r['id']}")]
+                                 for i, r in enumerate(rows, 1)])
 async def wallet_list_cmd(update, ctx):
     if not (allowed(update) or is_daughter(update)):
         await update.message.reply_text("🔒 هالبوت خاص بالعائلة بس."); return
-    await update.message.reply_text(await wallet_list_text(),
-        reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU)
+    if is_daughter(update):
+        await update.message.reply_text(await wallet_list_text(), reply_markup=DAUGHTER_MENU)
+    else:
+        await update.message.reply_text(await wallet_list_text(), reply_markup=wallet_delete_kb())
+async def wallet_delete_cb(update, ctx):
+    q = update.callback_query; await q.answer()
+    if not allowed(update): return
+    action, wid = q.data.split(":"); wid = int(wid)
+    if action == "wdelcancel":
+        await q.edit_message_text(await wallet_list_text(), reply_markup=wallet_delete_kb()); return
+    w = db.wallet_get(wid)
+    if not w:
+        await q.edit_message_text("هالحركة ما عادت موجودة 🤷"); return
+    if action == "wdel":
+        extra = "\nوبينحذف معها مصروف العائلة المرتبط فيها." if w["kind"] == "credit" else ""
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ إي، احذف", callback_data=f"wdelok:{wid}"),
+                                    InlineKeyboardButton("❌ لأ", callback_data="wdelcancel:0")]])
+        await q.edit_message_text(f"متأكد بدك تحذف هالحركة من محفظة {DAUGHTER_NAME}؟\n{wallet_line(w)}{extra}", reply_markup=kb)
+        return
+    gone = db.wallet_delete(wid)
+    bal = db.wallet_balance()
+    await q.edit_message_text(f"🗑 انحذفت: {wallet_line(gone)}\n👛 صار رصيد {DAUGHTER_NAME}: {fmt_syp(bal)}")
+    for uid in ALLOWED:
+        if uid != update.effective_user.id:
+            try: await ctx.bot.send_message(uid, f"🗑 {person(update)} حذف من محفظة {DAUGHTER_NAME}: {wallet_line(gone)}\n👛 صار رصيدها: {fmt_syp(bal)}")
+            except Exception: pass
+    if gone["kind"] == "credit" and DAUGHTER_ID:
+        try: await ctx.bot.send_message(DAUGHTER_ID, f"👛 تعدّل رصيد محفظتك، صار: {fmt_syp(bal)}")
+        except Exception: pass
 async def wallet_begin(update, ctx, mode):
     ctx.user_data["wallet"] = {"mode": mode}
     q = update.callback_query
@@ -385,8 +417,8 @@ async def wallet_note(update, ctx):
     amount, category = w["amount"], w["category"]
     menu = DAUGHTER_MENU if is_daughter(update) else MENU
     if w["mode"] == "topup":
-        db.add("expense", amount, "SYP", f"👧 مصروف {DAUGHTER_NAME}", note, person(update), update.effective_user.id)
-        db.wallet_add("credit", amount, category, note, person(update), update.effective_user.id)
+        tx_id = db.add("expense", amount, "SYP", f"👧 مصروف {DAUGHTER_NAME}", note, person(update), update.effective_user.id)
+        db.wallet_add("credit", amount, category, note, person(update), update.effective_user.id, tx_id=tx_id)
         await update.message.reply_text(
             f"✅ عطيت {DAUGHTER_NAME} {fmt_syp(amount)} — تسجّل مصروف عائلة وانضاف لمحفظتها\n"
             f"👛 صار رصيدها: {fmt_syp(db.wallet_balance())}", reply_markup=MENU)
@@ -414,7 +446,7 @@ async def wallet_cb(update, ctx):
     action = q.data.split(":")[0]
     if action == "wlist":
         await q.answer()
-        if allowed(update): await q.edit_message_text(await wallet_list_text())
+        if allowed(update): await q.edit_message_text(await wallet_list_text(), reply_markup=wallet_delete_kb())
         return ConversationHandler.END
     if not allowed(update):
         await q.answer("🔒", show_alert=True); return ConversationHandler.END
@@ -504,6 +536,7 @@ def main():
     app.add_handler(CommandHandler("undo", undo_cmd))
     app.add_handler(CommandHandler("list", list_cmd))
     app.add_handler(CallbackQueryHandler(tx_cb, pattern="^tx(edit|del|delok|cancel):"))
+    app.add_handler(CallbackQueryHandler(wallet_delete_cb, pattern="^wdel(ok|cancel)?:[0-9]+$"))
     app.add_handler(CommandHandler("export", export_cmd))
     app.add_handler(conv)
     app.add_handler(MessageHandler(filters.Regex("^📊 تقرير اليوم$"), lambda u, c: report_cmd(u, c, "day")))
