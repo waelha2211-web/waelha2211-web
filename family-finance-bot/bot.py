@@ -142,6 +142,21 @@ async def rate_cmd(update, ctx):
         f"100$ = {fmt_syp(100*db.rate)}  •  10,000 ل.س = {fmt_usd(10000/db.rate)}\n"
         f"{'🔄 بيتحدث تلقائياً من سعر السوق كل يوم' if db.get_setting('usd_rate_auto','1')=='1' else '✋ مضبوط يدوياً — /rate auto للتحديث التلقائي'}\n\n"
         "لتعديله يدوياً اكتب مثلاً: /rate 158")
+async def migrate_db_cmd(update, ctx):
+    if not allowed(update): return
+    new_url = os.getenv("NEW_DATABASE_URL", "")
+    if not new_url:
+        await update.effective_message.reply_text("ما في NEW_DATABASE_URL مضبوطة بإعدادات Render بعد.")
+        return
+    try:
+        r = db.migrate_to(new_url)
+    except Exception as e:
+        await update.effective_message.reply_text(f"⚠️ وقف النقل: {e}")
+        return
+    await update.effective_message.reply_text(
+        f"✅ انتقلت {r['transactions']} حركة و{r['settings']} إعدادات للقاعدة الجديدة، وتحققت من العدد ({r['verified']}).\n"
+        "هلأ بدّل DATABASE_URL برندر لرابط القاعدة الجديدة واحذف NEW_DATABASE_URL، وبعد النشر جرّب تقرير اليوم.")
+
 async def fix_old_cmd(update, ctx):
     if not await guard(update): return
     n = db.old_scale_count()
@@ -329,6 +344,7 @@ def main():
     app.add_handler(CommandHandler("help", help_cmd))
     app.add_handler(CommandHandler("rate", rate_cmd))
     app.add_handler(CommandHandler("fix_old", fix_old_cmd))
+    app.add_handler(CommandHandler("migrate_db", migrate_db_cmd))
     app.add_handler(CallbackQueryHandler(fix_old_cb, pattern="^fixold:"))
     app.add_handler(CommandHandler("budget", budget_cmd))
     app.add_handler(CommandHandler("undo", undo_cmd))

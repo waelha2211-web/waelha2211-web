@@ -11,8 +11,10 @@ def now(): return datetime.now(TZ)
 
 class DB:
     """SQLite محلياً، وPostgres (Neon) عند وجود DATABASE_URL."""
-    def __init__(self, path="finance.db"):
-        self.url = os.getenv("DATABASE_URL","")
+    def __init__(self, path="finance.db", url=None):
+        self.url = os.getenv("DATABASE_URL","") if url is None else url
+        if self.url.startswith("sqlite:///"):
+            path = self.url[len("sqlite:///"):]; self.url = ""
         self.pg = self.url.startswith(("postgres://","postgresql://"))
         if self.pg:
             import psycopg
@@ -34,6 +36,21 @@ class DB:
             note TEXT, person TEXT, user_id BIGINT, rate REAL, created_at TEXT)""")
         self.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
         if not self.pg: self.conn.commit()
+    def migrate_to(self, new_url):
+        """ينسخ كل الحركات والإعدادات لقاعدة جديدة فارغة. يرفض إذا الوجهة فيها حركات."""
+        dst = DB(url=new_url)
+        n_dst = dst.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+        if n_dst:
+            raise ValueError(f"destination already has {n_dst} transactions")
+        rows = self.execute("SELECT kind,amount,currency,category,note,person,user_id,rate,created_at FROM transactions ORDER BY id").fetchall()
+        for r in rows:
+            dst.execute("INSERT INTO transactions(kind,amount,currency,category,note,person,user_id,rate,created_at) VALUES(?,?,?,?,?,?,?,?,?)", tuple(r))
+        settings = self.execute("SELECT key,value FROM settings").fetchall()
+        for k, v in settings:
+            dst.set_setting(k, v)
+        if not dst.pg: dst.conn.commit()
+        check = dst.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+        return {"transactions": len(rows), "settings": len(settings), "verified": check}
     def get_setting(self, key, default=None):
         cur = self.execute("SELECT value FROM settings WHERE key=?", (key,))
         row = cur.fetchone()
