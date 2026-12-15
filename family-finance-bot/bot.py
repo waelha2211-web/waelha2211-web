@@ -385,6 +385,37 @@ async def batch_undo_cb(update, ctx):
 
 async def quick_text(update, ctx):
     text = update.message.text
+    if ctx.user_data.pop("voice_edit", False):
+        ctx.user_data.pop("pending_voice", None)
+        if text.strip() == "إلغاء":
+            await update.message.reply_text("انلغت 👍",
+                reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU); return
+        # النص المعدّل بيمر بنفس تأكيد الصوتي
+        if is_daughter(update):
+            import re
+            m = re.search(r"([\d][\d,]*)", text.translate(AR_DIGITS))
+            if not m:
+                await update.message.reply_text("ما لقيت مبلغ بالنص، جرّب مرة تانية أو استخدمي الأزرار 👇", reply_markup=DAUGHTER_MENU); return
+            from core import guess_category
+            amount = float(m.group(1).replace(",", ""))
+            category = guess_category(text, wallet=True)
+            ctx.user_data["pending_voice"] = {"text": text, "wallet": True, "amount": amount, "category": category, "note": text}
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ سجّليها", callback_data="vok:0"),
+                                        InlineKeyboardButton("✏️ عدّلي النص", callback_data="vedit:0"),
+                                        InlineKeyboardButton("❌ إلغاء", callback_data="vno:0")]])
+            await update.message.reply_text(f"✏️ النص: «{text}»\n💸 صرف {fmt_syp(amount)} {category} — صح؟", reply_markup=kb); return
+        parsed = parse_quick(text) or parse_quick("مصروف " + text)
+        if not parsed:
+            await update.message.reply_text("ما فهمت المبلغ من النص، جرّب: «صرفت 1300 محروقات»", reply_markup=MENU); return
+        kind, amount, currency, category, note = parsed
+        ctx.user_data["pending_voice"] = {"text": text, "kind": kind, "amount": amount, "currency": currency, "category": category, "note": note}
+        shown = fmt_syp(amount) if currency == "SYP" else fmt_usd(amount)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ سجّلها", callback_data="vok:0"),
+                                    InlineKeyboardButton("✏️ عدّل النص", callback_data="vedit:0"),
+                                    InlineKeyboardButton("❌ إلغاء", callback_data="vno:0")]])
+        await update.message.reply_text(
+            f"✏️ النص: «{text}»\n{'🟢 دخل' if kind=='income' else '🔴 مصروف'} {shown} {category} — صح؟", reply_markup=kb)
+        return
     if is_daughter(update):
         rows = parse_multi(text, wallet=True)
         if rows:
@@ -906,8 +937,9 @@ async def voice_handler(update, ctx):
             return
         amount = float(m.group(1).replace(",", ""))
         category = next((c for c in WALLET_CATS if c.split(" ",1)[1].split(" ")[0] in text), "✨ أخرى")
-        ctx.user_data["pending_voice"] = {"wallet": True, "amount": amount, "category": category, "note": text}
+        ctx.user_data["pending_voice"] = {"text": text, "wallet": True, "amount": amount, "category": category, "note": text}
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ سجّليها", callback_data="vok:0"),
+                                    InlineKeyboardButton("✏️ عدّلي النص", callback_data="vedit:0"),
                                     InlineKeyboardButton("❌ إلغاء", callback_data="vno:0")]])
         await update.message.reply_text(f"🎙 سمعتك: «{text}»\n💸 صرف {fmt_syp(amount)} {category} — صح؟", reply_markup=kb)
         return
@@ -916,14 +948,21 @@ async def voice_handler(update, ctx):
         await update.message.reply_text(f"🎙 سمعتك: «{text}»\nبس ما فهمت المبلغ. جرّب: «صرفت 200 مواصلات»")
         return
     kind, amount, currency, category, note = parsed
-    ctx.user_data["pending_voice"] = {"kind": kind, "amount": amount, "currency": currency, "category": category, "note": note}
+    ctx.user_data["pending_voice"] = {"text": text, "kind": kind, "amount": amount, "currency": currency, "category": category, "note": note}
     shown = fmt_syp(amount) if currency == "SYP" else fmt_usd(amount)
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ سجّلها", callback_data="vok:0"),
+                                InlineKeyboardButton("✏️ عدّل النص", callback_data="vedit:0"),
                                 InlineKeyboardButton("❌ إلغاء", callback_data="vno:0")]])
     await update.message.reply_text(
         f"🎙 سمعتك: «{text}»\n{'🟢 دخل' if kind=='income' else '🔴 مصروف'} {shown} {category} — صح؟", reply_markup=kb)
 async def voice_cb(update, ctx):
     q = update.callback_query; await q.answer()
+    if q.data == "vedit:0":
+        pending = ctx.user_data.get("pending_voice") or {}
+        ctx.user_data["voice_edit"] = True
+        await q.edit_message_text(
+            f"✏️ سمعتك: «{pending.get('text','')}»\nابعت النص الصح برسالة وحدة، مثال: صرفت 1300 محروقات\n(أو «إلغاء» للتراجع)")
+        return
     pending = ctx.user_data.pop("pending_voice", None)
     if q.data == "vno:0" or not pending:
         await q.edit_message_text("انلغت 👍"); return
@@ -1106,7 +1145,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^🔁 المتكررة$"), recurring_menu))
     app.add_handler(MessageHandler(filters.Regex("^🐷 الادخار$"), goals_menu))
     app.add_handler(CallbackQueryHandler(batch_undo_cb, pattern="^bundo:"))
-    app.add_handler(CallbackQueryHandler(voice_cb, pattern="^(vok|vno):"))
+    app.add_handler(CallbackQueryHandler(voice_cb, pattern="^(vok|vno|vedit):"))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, quick_text))
     jq = app.job_queue
