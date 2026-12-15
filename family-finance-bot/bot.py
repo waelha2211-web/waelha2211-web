@@ -4,7 +4,7 @@ from datetime import time
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ConversationHandler, ContextTypes, filters)
-from core import DB, report, parse_quick, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, fmt_syp, fmt_usd, TZ, now
+from core import DB, report, parse_quick, parse_multi, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, fmt_syp, fmt_usd, TZ, now
 
 db = DB(os.getenv("DB_PATH", "finance.db"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").split(",") if x.strip()}
@@ -310,16 +310,49 @@ async def export_cmd(update, ctx):
                                         caption="📤 حركات هالشهر (بيفتح بـ Excel)")
 
 async def quick_text(update, ctx):
+    text = update.message.text
     if is_daughter(update):
-        await update.message.reply_text("استخدمي الأزرار تحت 👇", reply_markup=DAUGHTER_MENU); return
+        rows = parse_multi(text, wallet=True)
+        if rows:
+            lines = []
+            for kind, amount, currency, category, note in rows:
+                amt = amount * db.rate if currency == "USD" else amount
+                db.wallet_add("debit", amt, category, note, person(update), update.effective_user.id)
+                lines.append(f"💸 {fmt_syp(amt)} {category}" + (f" — {note}" if note else ""))
+            bal = db.wallet_balance()
+            await update.message.reply_text(
+                f"✅ تسجّل {len(rows)} صرف:\n" + "\n".join(lines) + f"\n👛 باقي معك: {fmt_syp(bal)}",
+                reply_markup=DAUGHTER_MENU)
+            for uid in ALLOWED:
+                try: await ctx.bot.send_message(uid, f"💸 {DAUGHTER_NAME} سجّلت {len(rows)} صرف بمجموع {fmt_syp(sum(r[1] for r in rows))}\n👛 باقي معها: {fmt_syp(bal)}")
+                except Exception: pass
+        else:
+            await update.message.reply_text(
+                "استخدمي الأزرار تحت 👇 أو اكتبي صرفك أسطر، مثال:\nصرفت\n١٠٠ مواصلات\n١٥٠ تصوير",
+                reply_markup=DAUGHTER_MENU)
+        return
     if not await guard(update): return
     if await edit_amount_text(update, ctx): return
-    parsed = parse_quick(update.message.text)
+    if "\n" in text.strip():
+        rows = parse_multi(text)
+        if rows:
+            lines = []
+            for kind, amount, currency, category, note in rows:
+                db.add(kind, amount, currency, category, note, person(update), update.effective_user.id)
+                shown = fmt_syp(amount) if currency == "SYP" else fmt_usd(amount)
+                lines.append(f"{'🟢' if kind=='income' else '🔴'} {shown} {category}" + (f" — {note}" if note else ""))
+            await update.message.reply_text(f"✅ تسجّل {len(rows)} حركة:\n" + "\n".join(lines), reply_markup=MENU)
+            for uid in ALLOWED:
+                if uid != update.effective_user.id:
+                    try: await ctx.bot.send_message(uid, f"🔔 {person(update)} سجّل {len(rows)} حركة:\n" + "\n".join(lines))
+                    except Exception: pass
+            return
+    parsed = parse_quick(text)
     if parsed:
         kind, amount, currency, category, note = parsed
         await save_and_confirm(update, ctx, kind, amount, currency, category, note)
     else:
-        await update.message.reply_text("🤔 ما فهمت عليك. جرّب: «مصروف 500 أكل» أو استخدم الأزرار 👇", reply_markup=MENU)
+        await update.message.reply_text("🤔 ما فهمت عليك. جرّب: «مصروف 500 أكل» أو عدة أسطر:\nصرفت\n100 مواصلات\n150 تصوير", reply_markup=MENU)
 
 
 # ---------- محفظة مصروف البنت ----------
@@ -393,6 +426,10 @@ async def wallet_begin(update, ctx, mode):
         await update.message.reply_text(text)
     return W_AMOUNT
 async def wallet_amount(update, ctx):
+    if "wallet" not in ctx.user_data:
+        await update.message.reply_text("انقطعت الخطوة، بلّش من جديد من الأزرار 👇",
+            reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU)
+        return ConversationHandler.END
     try:
         amount = float(update.message.text.replace(",", "").replace("٬", ""))
         assert amount > 0
@@ -413,7 +450,11 @@ async def wallet_cat(update, ctx):
     await q.edit_message_text("📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
     return W_NOTE
 async def wallet_note(update, ctx):
-    w = ctx.user_data.pop("wallet")
+    w = ctx.user_data.pop("wallet", None)
+    if not w:
+        await update.message.reply_text("انقطعت الخطوة، بلّش من جديد من الأزرار 👇",
+            reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU)
+        return ConversationHandler.END
     note = "" if update.message.text.strip() == "-" else update.message.text.strip()
     amount, category = w["amount"], w["category"]
     menu = DAUGHTER_MENU if is_daughter(update) else MENU
@@ -452,6 +493,19 @@ async def wallet_cb(update, ctx):
     if not allowed(update):
         await q.answer("🔒", show_alert=True); return ConversationHandler.END
     return await wallet_begin(update, ctx, "topup" if action == "wtop" else "spend")
+async def wallet_escape(update, ctx):
+    """زر قائمة أثناء خطوة معلّقة: منلغي الخطوة ومننفذ الزر."""
+    ctx.user_data.pop("wallet", None)
+    text = update.message.text
+    if text == "👛 رصيدي وحركاتي":
+        await wallet_list_cmd(update, ctx)
+    elif text == "💸 صرفت" and is_daughter(update):
+        return await wallet_begin(update, ctx, "spend")
+    elif text == "↩️ تراجع" and is_daughter(update):
+        await daughter_undo(update, ctx)
+    elif text == "❓ مساعدة":
+        await help_cmd(update, ctx)
+    return ConversationHandler.END
 async def daughter_spend_begin(update, ctx):
     if not is_daughter(update): return ConversationHandler.END
     return await wallet_begin(update, ctx, "spend")
@@ -874,9 +928,11 @@ def main():
     wconv = ConversationHandler(
         entry_points=[CallbackQueryHandler(wallet_cb, pattern="^(wtop|wspend|wlist):"),
                       MessageHandler(filters.Regex("^💸 صرفت$"), daughter_spend_begin)],
-        states={W_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_amount)],
+        states={W_AMOUNT: [MessageHandler(filters.Regex("^(👛 رصيدي وحركاتي|💸 صرفت|↩️ تراجع|❓ مساعدة)$"), wallet_escape),
+                           MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_amount)],
                 W_CAT: [CallbackQueryHandler(wallet_cat, pattern="^wcat:")],
-                W_NOTE: [MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_note)]},
+                W_NOTE: [MessageHandler(filters.Regex("^(👛 رصيدي وحركاتي|💸 صرفت|↩️ تراجع|❓ مساعدة)$"), wallet_escape),
+                         MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_note)]},
         fallbacks=[CommandHandler("cancel", cancel)])
     app.add_handler(wconv)
     rconv = ConversationHandler(

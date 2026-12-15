@@ -473,3 +473,68 @@ def fetch_street_rate():
         return mid if 50 < mid < 1000 and sell >= buy else None
     except Exception:
         return None
+
+
+AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
+CAT_KEYWORDS = [
+    ("🚌 مواصلات", ["مواصلات", "بنزين", "تكسي", "تاكسي", "باص", "سرفيس"]),
+    ("🍞 أكل وشرب", ["أكل", "اكل", "خبز", "مطعم", "قهوة", "شاي", "حلويات", "فطور", "غدا", "عشا"]),
+    ("🧾 فواتير", ["فاتورة", "فواتير", "كهربا", "كهرباء", "مياه", "نت", "انترنت", "إنترنت", "اشتراك", "هاتف", "موبايل"]),
+    ("🏥 صحة", ["دوا", "دواء", "طبيب", "دكتور", "صيدلية", "تحليل", "مشفى", "مستشفى"]),
+    ("🎓 تعليم", ["تصوير", "ورقة", "ورق", "مصنف", "ملف", "قرطاسية", "مدرسة", "جامعة", "كتاب", "دفتر", "قلم", "محاضرة", "كورس", "دورة"]),
+    ("🛒 تسوق", ["تسوق", "لبس", "تياب", "حذاء", "سوق"]),
+    ("🏠 بيت", ["بيت", "إيجار", "ايجار", "منظفات"]),
+    ("🎁 هدايا", ["هدية", "هدايا"]),
+]
+WALLET_CAT_KEYWORDS = [
+    ("🚌 مواصلات", ["مواصلات", "بنزين", "تكسي", "تاكسي", "باص", "سرفيس"]),
+    ("🍞 أكل وشرب", ["أكل", "اكل", "خبز", "مطعم", "قهوة", "حلويات", "فطور", "غدا", "عشا", "عصير"]),
+    ("📚 قرطاسية ودراسة", ["تصوير", "ورقة", "ورق", "مصنف", "ملف", "قرطاسية", "مدرسة", "جامعة", "كتاب", "دفتر", "قلم", "محاضرة"]),
+    ("👗 لبس", ["لبس", "تياب", "حذاء", "فستان"]),
+    ("🎁 هدايا", ["هدية", "هدايا"]),
+]
+def guess_category(text, wallet=False):
+    for cat, words in (WALLET_CAT_KEYWORDS if wallet else CAT_KEYWORDS):
+        if any(w in text for w in words):
+            return cat
+    return "✨ أخرى"
+def parse_multi(text, wallet=False):
+    """عدة أسطر برسالة وحدة، كل سطر حركة: «صرفت\n١٠٠ مواصلات\n١٥٠ تصوير».
+    الأرقام عربية أو إنجليزية. أول سطر ممكن يحدد النوع (صرفت/مصروف/دخل/قبضت).
+    ترجع [(kind, amount, currency, category, note)] أو [] إذا ما في أسطر صالحة."""
+    t = text.translate(AR_DIGITS)
+    lines = [ln.strip(" -،") for ln in t.splitlines() if ln.strip()]
+    if not lines:
+        return []
+    kind = "expense"
+    first = lines[0]
+    for w in ("صرفت", "مصروف", "دفعت", "اشتريت"):
+        if first == w or first.startswith(w + " "):
+            kind = "expense"; lines[0] = first[len(w):].strip(); break
+    else:
+        for w in ("دخل", "قبضت", "استلمت"):
+            if first == w or first.startswith(w + " "):
+                kind = "income"; lines[0] = first[len(w):].strip(); break
+    out = []
+    for ln in lines:
+        if not ln:
+            continue
+        m = re.search(r"([\d][\d,]*(?:\.\d+)?)\s*(ألف|الف|مليون)?", ln)
+        if not m:
+            continue
+        amount = float(m.group(1).replace(",", ""))
+        if m.group(2):
+            amount *= NUM_WORDS[m.group(2)]
+        if amount <= 0:
+            continue
+        currency = "USD" if ("دولار" in ln or "$" in ln) else "SYP"
+        rest = (ln[:m.start()] + ln[m.end():]).replace("دولار", "").replace("$", "")
+        for w in NUM_WORDS:
+            rest = rest.replace(w, "")
+        rest = rest.strip(" -،")
+        # كلمات النوع الزائدة ما بتنحط بالملاحظة
+        for w in ("صرفت", "مصروف", "دفعت", "اشتريت", "دخل", "قبضت", "استلمت"):
+            if rest.startswith(w):
+                rest = rest[len(w):].strip(" -،")
+        out.append((kind, amount, currency, guess_category(rest, wallet), rest))
+    return out
