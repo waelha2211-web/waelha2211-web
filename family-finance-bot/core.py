@@ -46,7 +46,7 @@ class DB:
             self.conn.commit()
     @property
     def rate(self):  # كم ليرة مقابل الدولار
-        return float(self.get_setting("usd_rate", "12000"))
+        return float(self.get_setting("usd_rate", "158"))
     def add(self, kind, amount, currency, category, note, person, user_id):
         self.execute("INSERT INTO transactions(kind,amount,currency,category,note,person,user_id,rate,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
                      (kind, amount, currency, category, note, person, user_id, self.rate, now().isoformat()))
@@ -186,3 +186,21 @@ def parse_quick(text):
     category = next((c for c in cats if c.split(" ",1)[1].split(" ")[0] in rest), "✨ أخرى")
     note = rest
     return kind, amount, currency, category, note
+
+
+def fetch_street_rate():
+    """سعر السوق (الموازي) بالليرة الجديدة من SP Today: متوسط الشراء والمبيع.
+    يرجع None عند أي فشل، فيبقى السعر السابق كما هو."""
+    import urllib.request
+    try:
+        req = urllib.request.Request("https://sp-today.com/en/currency/us_dollar",
+                                     headers={"User-Agent": "Mozilla/5.0"})
+        html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
+        m = re.search(r"([0-9]+(?:\.[0-9]+)?) new SYP \([0-9,]+ old\) for buying and "
+                      r"([0-9]+(?:\.[0-9]+)?) new SYP", html)
+        if not m: return None
+        buy, sell = float(m.group(1)), float(m.group(2))
+        mid = (buy + sell) / 2
+        return mid if 50 < mid < 1000 and sell >= buy else None
+    except Exception:
+        return None
