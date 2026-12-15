@@ -370,6 +370,32 @@ def report(db, kind, ref=None):
     if inc and exp:
         save_pct = net/inc*100
         lines.append(f"🐷 نسبة الادخار من الدخل: {save_pct:.0f}% " + ("ممتاز! 🌟" if save_pct>=20 else "منيح، فينا نحسّن 💪" if save_pct>=0 else "انتبه، المصروف أكبر من الدخل 🚨"))
+    if kind == "month":
+        # مقارنة ذكية مع الشهر الماضي
+        prev_ref = s - timedelta(days=1)
+        ps, pe, _ = period_bounds("month", prev_ref)
+        prows = db.rows_between(ps, pe)
+        pexp = sum(to_syp(r["amount"], r["currency"], r["rate"]) for r in prows if r["kind"]=="expense")
+        if pexp:
+            diff = (exp - pexp) / pexp * 100
+            arrow = "⬆️" if diff > 0 else "⬇️" if diff < 0 else "➡️"
+            lines += ["", f"🔍 مقارنة بالشهر الماضي: المصروف {fmt_syp(exp)} مقابل {fmt_syp(pexp)} ({arrow} {abs(diff):.0f}%)"]
+            pcats = {}
+            for r in prows:
+                if r["kind"]=="expense":
+                    pcats[r["category"]] = pcats.get(r["category"],0) + to_syp(r["amount"],r["currency"],r["rate"])
+            changes = []
+            for c in set(cats) | set(pcats):
+                old, new = pcats.get(c,0), cats.get(c,0)
+                if old and abs(new-old) >= 100:
+                    changes.append((abs(new-old), c, old, new))
+            for _, c, old, new in sorted(changes, reverse=True)[:3]:
+                d = (new-old)/old*100
+                lines.append(f"• {c}: {fmt_syp(old)} ← {fmt_syp(new)} ({'⬆️' if d>0 else '⬇️'} {abs(d):.0f}%)")
+        big = max((r for r in rows if r["kind"]=="expense"),
+                  key=lambda r: to_syp(r["amount"],r["currency"],r["rate"]), default=None)
+        if big:
+            lines.append(f"💸 أكبر مصروف هالشهر: {fmt_syp(to_syp(big['amount'],big['currency'],big['rate']))} {big['category']}" + (f" — {big['note']}" if big["note"] else ""))
     budget = float(db.get_setting("monthly_budget","0") or 0)
     if kind=="month" and budget:
         pct = exp/budget*100
