@@ -363,7 +363,7 @@ def report(db, kind, ref=None):
     people = {}
     for r in rows:
         if r["kind"]=="expense":
-            name = AR_NAMES.get(r["person"], r["person"])
+            name = ar_name(r["person"])
             people[name] = people.get(name,0) + to_syp(r["amount"],r["currency"],r["rate"])
     if len(people) > 1:
         lines += ["", "👥 مين صرف:"]
@@ -546,3 +546,10 @@ def parse_multi(text, wallet=False):
     return out
 
 AR_NAMES = {"Wael": "وائل", "wael": "وائل", "Abeer": "عبير", "abeer": "عبير", "Saly": "سالي"}
+def ar_name(name):
+    if not name: return name
+    low = str(name).strip().lower()
+    for en, ar in (("wael", "وائل"), ("abeer", "عبير"), ("saly", "سالي")):
+        if low == en or low.startswith(en + " "):
+            return ar
+    return AR_NAMES.get(name, name)
