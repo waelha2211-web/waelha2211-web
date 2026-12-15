@@ -75,6 +75,7 @@ async def help_cmd(update, ctx):
         "• 🧾 الحركات: آخر 10 حركات، فيك تعدّل مبلغ أي وحدة أو تحذفها (مكررة/بالغلط)\n"
         "• ↩️ تراجع: بيحذف آخر حركة سجلتها إنت\n"
         "• 👧 محفظة البنت: عطيها مصروف (بينحسب مصروف عائلة مرة وحدة وبينضاف لرصيدها)، وصرفها بينقص رصيدها بس بدون ما يأثر على حساباتكم، ومن «رصيدها وحركاتها» فيك تحذف أي حركة محفظة غلط وبينسحب معها مصروف العائلة المرتبط\n"
+        "• 🎙 التسجيل الصوتي: ابعت رسالة صوتية «صرفت 200 مواصلات» وبأكد معك قبل التسجيل\n"
         "• التقارير التلقائية: كل يوم 9 المسا، وكل جمعة، وأول كل شهر — بتوصلك إنت وزوجتك 📬",
         reply_markup=MENU)
 
@@ -678,6 +679,83 @@ async def goal_amount(update, ctx):
             except Exception: pass
     return ConversationHandler.END
 
+
+# ---------- التسجيل الصوتي (Groq Whisper) ----------
+def transcribe_voice(data: bytes) -> str:
+    """تفريغ رسالة صوتية عبر Groq Whisper. يحتاج GROQ_API_KEY بمتغيرات Render."""
+    import json, urllib.request, uuid
+    key = os.getenv("GROQ_API_KEY", "")
+    if not key:
+        raise RuntimeError("no_key")
+    boundary = uuid.uuid4().hex
+    body = b""
+    for name, value in [("model", "whisper-large-v3-turbo"), ("language", "ar"), ("response_format", "json")]:
+        body += f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n".encode()
+    body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.ogg\"\r\n"
+              "Content-Type: audio/ogg\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+    req = urllib.request.Request("https://api.groq.com/openai/v1/audio/transcriptions", data=body,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return json.loads(r.read()).get("text", "").strip()
+async def voice_handler(update, ctx):
+    if not (allowed(update) or is_daughter(update)):
+        await update.message.reply_text("🔒 هالبوت خاص بالعائلة بس."); return
+    if not os.getenv("GROQ_API_KEY"):
+        await update.message.reply_text("🎙 التسجيل الصوتي لسا مو مفعّل: لازم ينضاف GROQ_API_KEY بمتغيرات Render.")
+        return
+    await update.message.reply_text("🎙 عم اسمعك...")
+    try:
+        f = await (update.message.voice or update.message.audio).get_file()
+        data = bytes(await f.download_as_bytearray())
+        import asyncio
+        text = await asyncio.to_thread(transcribe_voice, data)
+    except Exception:
+        await update.message.reply_text("⚠️ ما قدرت فرّغ الصوت، جرّب مرة تانية أو اكتبها كتابة.")
+        return
+    if not text:
+        await update.message.reply_text("🤔 ما سمعت شي واضح، جرّب مرة تانية."); return
+    if is_daughter(update):
+        import re
+        m = re.search(r"([\d][\d,]*)", text)
+        if not m:
+            await update.message.reply_text(f"سمعتك: «{text}»\nبس ما لقيت مبلغ. قولي مثلاً: صرفت 50 قرطاسية")
+            return
+        amount = float(m.group(1).replace(",", ""))
+        category = next((c for c in WALLET_CATS if c.split(" ",1)[1].split(" ")[0] in text), "✨ أخرى")
+        ctx.user_data["pending_voice"] = {"wallet": True, "amount": amount, "category": category, "note": text}
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ سجّليها", callback_data="vok:0"),
+                                    InlineKeyboardButton("❌ إلغاء", callback_data="vno:0")]])
+        await update.message.reply_text(f"🎙 سمعتك: «{text}»\n💸 صرف {fmt_syp(amount)} {category} — صح؟", reply_markup=kb)
+        return
+    parsed = parse_quick(text) or parse_quick("مصروف " + text)
+    if not parsed:
+        await update.message.reply_text(f"🎙 سمعتك: «{text}»\nبس ما فهمت المبلغ. جرّب: «صرفت 200 مواصلات»")
+        return
+    kind, amount, currency, category, note = parsed
+    ctx.user_data["pending_voice"] = {"kind": kind, "amount": amount, "currency": currency, "category": category, "note": note}
+    shown = fmt_syp(amount) if currency == "SYP" else fmt_usd(amount)
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ سجّلها", callback_data="vok:0"),
+                                InlineKeyboardButton("❌ إلغاء", callback_data="vno:0")]])
+    await update.message.reply_text(
+        f"🎙 سمعتك: «{text}»\n{'🟢 دخل' if kind=='income' else '🔴 مصروف'} {shown} {category} — صح؟", reply_markup=kb)
+async def voice_cb(update, ctx):
+    q = update.callback_query; await q.answer()
+    pending = ctx.user_data.pop("pending_voice", None)
+    if q.data == "vno:0" or not pending:
+        await q.edit_message_text("انلغت 👍"); return
+    if pending.get("wallet"):
+        if not is_daughter(update): return
+        db.wallet_add("debit", pending["amount"], pending["category"], pending["note"], person(update), update.effective_user.id)
+        bal = db.wallet_balance()
+        await q.edit_message_text(f"✅ تسجّل صرف {fmt_syp(pending['amount'])} {pending['category']}\n👛 باقي معك: {fmt_syp(bal)}")
+        for uid in ALLOWED:
+            try: await ctx.bot.send_message(uid, f"💸 {DAUGHTER_NAME} صرفت {fmt_syp(pending['amount'])} {pending['category']} (صوتياً)\n👛 باقي معها: {fmt_syp(bal)}")
+            except Exception: pass
+        return
+    if not allowed(update): return
+    await q.edit_message_text("✅ عم سجّلها...")
+    await save_and_confirm(update, ctx, pending["kind"], pending["amount"], pending["currency"], pending["category"], pending["note"])
+
 # ---------- التقارير التلقائية ----------
 TITLES = {"day": "🌙 تقرير اليوم", "week": "📅 تقرير الأسبوع", "month": "🗓 تقرير الشهر الماضي"}
 async def send_report(ctx, kind, title=None, ref=None, marker=None):
@@ -805,6 +883,8 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^👛 رصيدي وحركاتي$"), wallet_list_cmd))
     app.add_handler(MessageHandler(filters.Regex("^🔁 المتكررة$"), recurring_menu))
     app.add_handler(MessageHandler(filters.Regex("^🐷 الادخار$"), goals_menu))
+    app.add_handler(CallbackQueryHandler(voice_cb, pattern="^(vok|vno):"))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, quick_text))
     jq = app.job_queue
     jq.run_daily(daily_job, time=time(21, 0, tzinfo=TZ))
