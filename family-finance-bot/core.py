@@ -74,6 +74,28 @@ class DB:
         self.execute("DELETE FROM transactions WHERE id=?", (vals[0],))
         if not self.pg: self.conn.commit()
         return vals
+    def recent(self, limit=10):
+        cur = self.execute("SELECT id,kind,amount,currency,category,note,person,created_at FROM transactions ORDER BY id DESC LIMIT ?", (limit,))
+        cols = ["id","kind","amount","currency","category","note","person","created_at"]
+        return [dict(zip(cols, r)) if self.pg else {c: r[c] for c in cols} for r in cur.fetchall()]
+    def get_tx(self, tx_id):
+        cur = self.execute("SELECT id,kind,amount,currency,category,note,person,created_at FROM transactions WHERE id=?", (tx_id,))
+        r = cur.fetchone()
+        if not r: return None
+        cols = ["id","kind","amount","currency","category","note","person","created_at"]
+        return dict(zip(cols, r)) if self.pg else {c: r[c] for c in cols}
+    def delete_tx(self, tx_id):
+        tx = self.get_tx(tx_id)
+        if not tx: return None
+        self.execute("DELETE FROM transactions WHERE id=?", (tx_id,))
+        if not self.pg: self.conn.commit()
+        return tx
+    def update_amount(self, tx_id, amount):
+        tx = self.get_tx(tx_id)
+        if not tx: return None
+        self.execute("UPDATE transactions SET amount=? WHERE id=?", (amount, tx_id))
+        if not self.pg: self.conn.commit()
+        return self.get_tx(tx_id)
     def rows_between(self, start, end):
         cur = self.execute("SELECT kind,amount,currency,category,note,person,rate,created_at FROM transactions WHERE created_at>=? AND created_at<? ORDER BY created_at",
                            (start.isoformat(), end.isoformat()))

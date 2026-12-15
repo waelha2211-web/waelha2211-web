@@ -17,7 +17,7 @@ MENU = ReplyKeyboardMarkup(
     [["➕ دخل", "➖ مصروف"],
      ["📊 تقرير اليوم", "📅 تقرير الأسبوع", "🗓 تقرير الشهر"],
      ["💱 سعر الصرف", "🎯 الميزانية", "↩️ تراجع"],
-     ["📤 تصدير Excel", "❓ مساعدة"]], resize_keyboard=True)
+     ["🧾 الحركات", "📤 تصدير Excel", "❓ مساعدة"]], resize_keyboard=True)
 AMOUNT, CURRENCY, CATEGORY, NOTE = range(4)
 
 def allowed(update):
@@ -46,6 +46,7 @@ async def help_cmd(update, ctx):
         "• إدخال سريع برسالة وحدة: «صرفت 200 مواصلات» / «قبضت 300 دولار»\n"
         "• 💱 سعر الصرف: حدّث سعر الدولار، وكل التقارير بتحوّل تلقائياً\n"
         "• 🎯 الميزانية: حدّد ميزانية الشهر وبنبّهك عند 80%\n"
+        "• 🧾 الحركات: آخر 10 حركات، فيك تعدّل مبلغ أي وحدة أو تحذفها (مكررة/بالغلط)\n"
         "• ↩️ تراجع: بيحذف آخر حركة سجلتها إنت\n"
         "• التقارير التلقائية: كل يوم 9 المسا، وكل جمعة، وأول كل شهر — بتوصلك إنت وزوجتك 📬",
         reply_markup=MENU)
@@ -182,6 +183,70 @@ async def undo_cmd(update, ctx):
         await update.message.reply_text(f"↩️ انحذفت آخر حركة: {'دخل' if kind=='income' else 'مصروف'} {shown} {category}", reply_markup=MENU)
     else:
         await update.message.reply_text("ما في حركات إلك لأتراجع عنها 🤷", reply_markup=MENU)
+def tx_line(r):
+    shown = fmt_syp(r["amount"]) if r["currency"] == "SYP" else fmt_usd(r["amount"])
+    icon = "🟢" if r["kind"] == "income" else "🔴"
+    return f"{icon} {shown} {r['category']}" + (f" — {r['note']}" if r["note"] else "") + f" ({r['person']}، {r['created_at'][5:16].replace('T',' ')})"
+async def list_cmd(update, ctx):
+    if not await guard(update): return
+    rows = db.recent(10)
+    if not rows:
+        await update.message.reply_text("ما في حركات مسجلة بعد 🤷", reply_markup=MENU); return
+    lines = ["🧾 آخر الحركات (الأحدث فوق):", ""]
+    kb = []
+    for i, r in enumerate(rows, 1):
+        lines.append(f"{i}. {tx_line(r)}")
+        kb.append([InlineKeyboardButton(f"✏️ تعديل {i}", callback_data=f"txedit:{r['id']}"),
+                   InlineKeyboardButton(f"🗑 حذف {i}", callback_data=f"txdel:{r['id']}")])
+    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(kb))
+async def tx_cb(update, ctx):
+    q = update.callback_query; await q.answer()
+    if not allowed(update): return
+    action, tx_id = q.data.split(":"); tx_id = int(tx_id)
+    tx = db.get_tx(tx_id)
+    if not tx:
+        await q.edit_message_text("هالحركة ما عادت موجودة 🤷"); return
+    if action == "txdel":
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ إي، احذف", callback_data=f"txdelok:{tx_id}"),
+                                    InlineKeyboardButton("❌ لأ", callback_data="txcancel:0")]])
+        await q.edit_message_text(f"متأكد بدك تحذف هالحركة؟\n{tx_line(tx)}", reply_markup=kb)
+    elif action == "txdelok":
+        gone = db.delete_tx(tx_id)
+        await q.edit_message_text(f"🗑 انحذفت: {tx_line(gone)}" if gone else "هالحركة ما عادت موجودة 🤷")
+        for uid in ALLOWED:
+            if uid != update.effective_user.id and gone:
+                try: await ctx.bot.send_message(uid, f"🗑 {person(update)} حذف حركة: {tx_line(gone)}")
+                except Exception: pass
+    elif action == "txedit":
+        ctx.user_data["edit_tx"] = tx_id
+        await q.edit_message_text(f"✏️ اكتب المبلغ الصحيح لهالحركة (نفس العملة):\n{tx_line(tx)}\nأو ابعت «إلغاء»")
+    else:
+        await q.edit_message_text("تمام، ما غيّرت شي 👍")
+async def edit_amount_text(update, ctx):
+    """إذا في تعديل مبلغ معلّق، الرسالة الجاية هي المبلغ الجديد."""
+    tx_id = ctx.user_data.get("edit_tx")
+    if not tx_id: return False
+    text = update.message.text.strip()
+    if text in ("إلغاء", "الغاء", "-"):
+        ctx.user_data.pop("edit_tx", None)
+        await update.message.reply_text("انلغى التعديل 👍", reply_markup=MENU); return True
+    try:
+        amount = float(text.replace(",", "").replace("٬", ""))
+        assert amount > 0
+    except Exception:
+        await update.message.reply_text("⚠️ اكتب رقم صحيح للمبلغ، أو «إلغاء»"); return True
+    ctx.user_data.pop("edit_tx", None)
+    old = db.get_tx(tx_id)
+    new = db.update_amount(tx_id, amount)
+    if new:
+        await update.message.reply_text(f"✏️ تعدّلت الحركة:\nقبل: {tx_line(old)}\nبعد: {tx_line(new)}", reply_markup=MENU)
+        for uid in ALLOWED:
+            if uid != update.effective_user.id:
+                try: await ctx.bot.send_message(uid, f"✏️ {person(update)} عدّل حركة: {tx_line(new)}")
+                except Exception: pass
+    else:
+        await update.message.reply_text("هالحركة ما عادت موجودة 🤷", reply_markup=MENU)
+    return True
 async def export_cmd(update, ctx):
     if not await guard(update): return
     from core import period_bounds
@@ -199,12 +264,13 @@ async def export_cmd(update, ctx):
 
 async def quick_text(update, ctx):
     if not await guard(update): return
+    if await edit_amount_text(update, ctx): return
     parsed = parse_quick(update.message.text)
     if parsed:
         kind, amount, currency, category, note = parsed
         await save_and_confirm(update, ctx, kind, amount, currency, category, note)
     else:
-        await update.message.reply_text("🤔 ما فهمت عليك. جرّب: «مصروف 50 ألف أكل» أو استخدم الأزرار 👇", reply_markup=MENU)
+        await update.message.reply_text("🤔 ما فهمت عليك. جرّب: «مصروف 500 أكل» أو استخدم الأزرار 👇", reply_markup=MENU)
 
 # ---------- التقارير التلقائية ----------
 TITLES = {"day": "🌙 تقرير اليوم", "week": "📅 تقرير الأسبوع", "month": "🗓 تقرير الشهر الماضي"}
@@ -262,6 +328,8 @@ def main():
     app.add_handler(CallbackQueryHandler(fix_old_cb, pattern="^fixold:"))
     app.add_handler(CommandHandler("budget", budget_cmd))
     app.add_handler(CommandHandler("undo", undo_cmd))
+    app.add_handler(CommandHandler("list", list_cmd))
+    app.add_handler(CallbackQueryHandler(tx_cb, pattern="^tx(edit|del|delok|cancel):"))
     app.add_handler(CommandHandler("export", export_cmd))
     app.add_handler(conv)
     app.add_handler(MessageHandler(filters.Regex("^📊 تقرير اليوم$"), lambda u, c: report_cmd(u, c, "day")))
@@ -270,6 +338,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^💱 سعر الصرف$"), rate_cmd))
     app.add_handler(MessageHandler(filters.Regex("^🎯 الميزانية$"), budget_cmd))
     app.add_handler(MessageHandler(filters.Regex("^↩️ تراجع$"), undo_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^🧾 الحركات$"), list_cmd))
     app.add_handler(MessageHandler(filters.Regex("^📤 تصدير Excel$"), export_cmd))
     app.add_handler(MessageHandler(filters.Regex("^❓ مساعدة$"), help_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, quick_text))
