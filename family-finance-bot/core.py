@@ -183,6 +183,40 @@ class DB:
         if r:
             self.execute("UPDATE recurring SET last_notified=? WHERE id=?", (r["next_due"], rid))
             if not self.pg: self.conn.commit()
+    # ---- أهداف ادخار (حصالة) ----
+    def _init_goals(self):
+        idcol = "SERIAL PRIMARY KEY" if self.pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        self.execute(f"""CREATE TABLE IF NOT EXISTS goals(
+            id {idcol}, name TEXT, target REAL, saved REAL DEFAULT 0, created_at TEXT)""")
+        if not self.pg: self.conn.commit()
+    def goal_add(self, name, target):
+        self._init_goals()
+        self.execute("INSERT INTO goals(name,target,saved,created_at) VALUES(?,?,0,?)", (name, target, now().isoformat()))
+        if not self.pg: self.conn.commit()
+    def goals_list(self):
+        self._init_goals()
+        cur = self.execute("SELECT * FROM goals ORDER BY id")
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, r)) if self.pg else dict(r) for r in cur.fetchall()]
+    def goal_get(self, gid):
+        self._init_goals()
+        cur = self.execute("SELECT * FROM goals WHERE id=?", (gid,))
+        row = cur.fetchone()
+        if not row: return None
+        cols = [d[0] for d in cur.description]
+        return dict(zip(cols, row)) if self.pg else dict(row)
+    def goal_deposit(self, gid, amount):
+        g = self.goal_get(gid)
+        if not g: return None
+        self.execute("UPDATE goals SET saved=saved+? WHERE id=?", (amount, gid))
+        if not self.pg: self.conn.commit()
+        return self.goal_get(gid)
+    def goal_delete(self, gid):
+        g = self.goal_get(gid)
+        if g:
+            self.execute("DELETE FROM goals WHERE id=?", (gid,))
+            if not self.pg: self.conn.commit()
+        return g
     def get_setting(self, key, default=None):
         cur = self.execute("SELECT value FROM settings WHERE key=?", (key,))
         row = cur.fetchone()
