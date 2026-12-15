@@ -4,7 +4,7 @@ from datetime import time
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ConversationHandler, ContextTypes, filters)
-from core import DB, report, parse_quick, EXPENSE_CATS, INCOME_CATS, fmt_syp, fmt_usd, TZ, now
+from core import DB, report, parse_quick, missed_reports, EXPENSE_CATS, INCOME_CATS, fmt_syp, fmt_usd, TZ, now
 
 db = DB(os.getenv("DB_PATH", "finance.db"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").split(",") if x.strip()}
@@ -180,16 +180,35 @@ async def quick_text(update, ctx):
         await update.message.reply_text("🤔 ما فهمت عليك. جرّب: «مصروف 50 ألف أكل» أو استخدم الأزرار 👇", reply_markup=MENU)
 
 # ---------- التقارير التلقائية ----------
-async def send_report(ctx, kind, title):
-    text = f"{title}\n\n" + report(db, kind)
+TITLES = {"day": "🌙 تقرير اليوم", "week": "📅 تقرير الأسبوع", "month": "🗓 تقرير الشهر الماضي"}
+async def send_report(ctx, kind, title=None, ref=None, marker=None):
+    text = f"{title or TITLES[kind]}\n\n" + report(db, kind, ref)
+    sent = 0
     for uid in ALLOWED:
-        try: await ctx.bot.send_message(uid, text)
+        try:
+            await ctx.bot.send_message(uid, text); sent += 1
         except Exception: pass
-async def daily_job(ctx): await send_report(ctx, "day", "🌙 تقرير اليوم")
-async def weekly_job(ctx): await send_report(ctx, "week", "📅 تقرير الأسبوع")
+    if marker and (sent or not ALLOWED):
+        db.set_setting(f"last_{kind}_report", marker)
+async def daily_job(ctx):
+    await send_report(ctx, "day", marker=now().date().isoformat())
+async def weekly_job(ctx):
+    await send_report(ctx, "week", marker=now().date().isoformat())
 async def monthly_job(ctx):
     if now().day == 1:
-        await send_report(ctx, "month", "🗓 تقرير الشهر الجديد — ملخص الشهر الحالي")
+        from datetime import timedelta
+        prev = now().date().replace(day=1) - timedelta(days=1)
+        await send_report(ctx, "month", ref=prev, marker=f"{prev.year:04d}-{prev.month:02d}")
+async def catch_up_reports(ctx):
+    """الخدمة المجانية تنام عند الخمول، فقد يفوت موعد التقرير وهي نائمة.
+    عند كل إقلاع نعوّض ما فات حديثاً، مرة واحدة فقط بفضل علامات الإرسال."""
+    last = {k: db.get_setting(f"last_{k}_report") for k in ("day", "week", "month")}
+    last = {k: v for k, v in last.items() if v}
+    for kind, ref, marker in missed_reports(now(), last):
+        await send_report(ctx, kind, ref=ref, marker=marker)
+    for kind in ("day", "week", "month"):
+        if not db.get_setting(f"last_{kind}_report"):
+            db.set_setting(f"last_{kind}_report", "init")
 
 def main():
     app = Application.builder().token(os.environ["BOT_TOKEN"]).build()
@@ -221,6 +240,7 @@ def main():
     jq.run_daily(daily_job, time=time(21, 0, tzinfo=TZ))
     jq.run_daily(weekly_job, time=time(21, 5, tzinfo=TZ), days=(4,))  # الجمعة
     jq.run_daily(monthly_job, time=time(9, 0, tzinfo=TZ))
+    jq.run_once(catch_up_reports, when=5)
     # على Render المجاني: Web Service + webhook (بينام عند الخمول وبيصحى على أول رسالة)
     # محلياً: polling
     external = os.getenv("RENDER_EXTERNAL_URL", "")
