@@ -4,7 +4,7 @@ from datetime import time
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ConversationHandler, ContextTypes, filters)
-from core import DB, report, parse_quick, parse_multi, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, fmt_syp, fmt_usd, TZ, now
+from core import DB, report, parse_quick, parse_multi, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, AR_DIGITS, fmt_syp, fmt_usd, TZ, now
 
 db = DB(os.getenv("DB_PATH", "finance.db"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").split(",") if x.strip()}
@@ -86,8 +86,12 @@ async def begin_add(update, ctx, kind):
     await update.message.reply_text("💵 قديش المبلغ؟ (اكتب الرقم بس، مثال: 500 أو 100)")
     return AMOUNT
 async def got_amount(update, ctx):
+    if "\n" in update.message.text.strip() or any(ch.isalpha() for ch in update.message.text):
+        ctx.user_data.pop("tx", None)
+        await quick_text(update, ctx)
+        return ConversationHandler.END
     try:
-        amount = float(update.message.text.replace(",", "").replace("٬", ""))
+        amount = float(update.message.text.translate(AR_DIGITS).replace(",", "").replace("٬", ""))
         assert amount > 0
     except Exception:
         await update.message.reply_text("⚠️ اكتب رقم صحيح، مثال: 500")
@@ -113,6 +117,11 @@ async def got_note(update, ctx):
     tx = ctx.user_data.pop("tx")
     note = "" if update.message.text.strip() == "-" else update.message.text.strip()
     await save_and_confirm(update, ctx, tx["kind"], tx["amount"], tx["currency"], tx["category"], note)
+    return ConversationHandler.END
+async def start_reset(update, ctx):
+    for k in ("tx", "wallet", "rec", "goal"):
+        ctx.user_data.pop(k, None)
+    await start(update, ctx)
     return ConversationHandler.END
 async def cancel(update, ctx):
     ctx.user_data.pop("tx", None)
@@ -478,8 +487,12 @@ async def wallet_amount(update, ctx):
         await update.message.reply_text("انقطعت الخطوة، بلّش من جديد من الأزرار 👇",
             reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU)
         return ConversationHandler.END
+    if "\n" in update.message.text.strip() or any(ch.isalpha() for ch in update.message.text):
+        ctx.user_data.pop("wallet", None)
+        await quick_text(update, ctx)
+        return ConversationHandler.END
     try:
-        amount = float(update.message.text.replace(",", "").replace("٬", ""))
+        amount = float(update.message.text.translate(AR_DIGITS).replace(",", "").replace("٬", ""))
         assert amount > 0
     except Exception:
         await update.message.reply_text("⚠️ اكتب رقم صحيح، مثال: 200")
@@ -972,7 +985,7 @@ def main():
                 CURRENCY: [CallbackQueryHandler(got_currency, pattern="^cur:")],
                 CATEGORY: [CallbackQueryHandler(got_category, pattern="^cat:")],
                 NOTE: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_note)]},
-        fallbacks=[CommandHandler("cancel", cancel)])
+        fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start_reset)])
     wconv = ConversationHandler(
         entry_points=[CallbackQueryHandler(wallet_cb, pattern="^(wtop|wspend|wlist):"),
                       MessageHandler(filters.Regex("^💸 صرفت$"), daughter_spend_begin)],
@@ -981,7 +994,7 @@ def main():
                 W_CAT: [CallbackQueryHandler(wallet_cat, pattern="^wcat:")],
                 W_NOTE: [MessageHandler(filters.Regex("^(👛 رصيدي وحركاتي|💸 صرفت|↩️ تراجع|❓ مساعدة)$"), wallet_escape),
                          MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_note)]},
-        fallbacks=[CommandHandler("cancel", cancel)])
+        fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start_reset)])
     app.add_handler(wconv)
     rconv = ConversationHandler(
         entry_points=[CallbackQueryHandler(recurring_cb, pattern="^(radd|rdel|rpay|rskip):")],
@@ -993,14 +1006,14 @@ def main():
                 R_FREQ: [CallbackQueryHandler(recurring_freq, pattern="^rfreq:")],
                 R_DAY: [CallbackQueryHandler(recurring_day, pattern="^rday:"),
                         MessageHandler(filters.TEXT & ~filters.COMMAND, recurring_day)]},
-        fallbacks=[CommandHandler("cancel", cancel)])
+        fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start_reset)])
     app.add_handler(rconv)
     gconv = ConversationHandler(
         entry_points=[CallbackQueryHandler(goals_cb, pattern="^(gadd|gdep|gdel):")],
         states={G_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, goal_name)],
                 G_TARGET: [MessageHandler(filters.TEXT & ~filters.COMMAND, goal_target)],
                 G_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, goal_amount)]},
-        fallbacks=[CommandHandler("cancel", cancel)])
+        fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start_reset)])
     app.add_handler(gconv)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("myid", myid_cmd))
