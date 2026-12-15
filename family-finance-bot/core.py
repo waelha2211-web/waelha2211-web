@@ -37,7 +37,14 @@ class DB:
         self.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
         self.execute(f"""CREATE TABLE IF NOT EXISTS wallet(
             id {idcol}, kind TEXT, amount REAL, category TEXT,
-            note TEXT, by_person TEXT, user_id BIGINT, created_at TEXT)""")
+            note TEXT, by_person TEXT, user_id BIGINT, created_at TEXT, tx_id BIGINT)""")
+        # قواعد موجودة من قبل ربط المحفظة بحركة العائلة: أضف العمود إن غاب
+        if self.pg:
+            self.execute("ALTER TABLE wallet ADD COLUMN IF NOT EXISTS tx_id BIGINT")
+        else:
+            cols = [r[1] for r in self.execute("PRAGMA table_info(wallet)").fetchall()]
+            if "tx_id" not in cols:
+                self.execute("ALTER TABLE wallet ADD COLUMN tx_id BIGINT")
         if not self.pg: self.conn.commit()
     def migrate_to(self, new_url):
         """ينسخ كل الحركات والإعدادات لقاعدة جديدة فارغة. يرفض إذا الوجهة فيها حركات."""
@@ -55,10 +62,36 @@ class DB:
         check = dst.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
         return {"transactions": len(rows), "settings": len(settings), "verified": check}
     # ---- محفظة مصروف البنت (بالليرة الجديدة، منفصلة عن حسابات العائلة) ----
-    def wallet_add(self, kind, amount, category, note, by_person, user_id):
-        self.execute("INSERT INTO wallet(kind,amount,category,note,by_person,user_id,created_at) VALUES(?,?,?,?,?,?,?)",
-                     (kind, amount, category, note, by_person, user_id, now().isoformat()))
+    def wallet_add(self, kind, amount, category, note, by_person, user_id, tx_id=None):
+        cur = self.execute("INSERT INTO wallet(kind,amount,category,note,by_person,user_id,created_at,tx_id) VALUES(?,?,?,?,?,?,?,?)",
+                     (kind, amount, category, note, by_person, user_id, now().isoformat(), tx_id))
         if not self.pg: self.conn.commit()
+        return cur.lastrowid if not self.pg else None
+    def wallet_get(self, wallet_id):
+        cur = self.execute("SELECT * FROM wallet WHERE id=?", (wallet_id,))
+        row = cur.fetchone()
+        if not row: return None
+        cols = [d[0] for d in cur.description]
+        return dict(zip(cols, row)) if self.pg else dict(row)
+    def _legacy_topup_tx(self, w):
+        """شحن محفظة قديم بلا tx_id: طابق حركة مصروف العائلة بنفس المبلغ والمستخدم."""
+        cur = self.execute(
+            "SELECT id FROM transactions WHERE kind='expense' AND currency='SYP' "
+            "AND category LIKE '👧 مصروف%' AND amount=? AND user_id=? ORDER BY id DESC LIMIT 1",
+            (w["amount"], w["user_id"]))
+        row = cur.fetchone()
+        return row[0] if row else None
+    def wallet_delete(self, wallet_id):
+        """يحذف حركة محفظة، وإذا كانت شحناً يحذف معها مصروف العائلة المرتبط بها."""
+        w = self.wallet_get(wallet_id)
+        if not w: return None
+        self.execute("DELETE FROM wallet WHERE id=?", (wallet_id,))
+        if w["kind"] == "credit":
+            tx_id = w.get("tx_id") or self._legacy_topup_tx(w)
+            if tx_id:
+                self.execute("DELETE FROM transactions WHERE id=?", (tx_id,))
+        if not self.pg: self.conn.commit()
+        return w
     def wallet_balance(self):
         cur = self.execute("SELECT COALESCE(SUM(CASE WHEN kind='credit' THEN amount ELSE -amount END),0) FROM wallet")
         return cur.fetchone()[0]
@@ -93,9 +126,15 @@ class DB:
     def rate(self):  # كم ليرة مقابل الدولار
         return float(self.get_setting("usd_rate", "158"))
     def add(self, kind, amount, currency, category, note, person, user_id):
-        self.execute("INSERT INTO transactions(kind,amount,currency,category,note,person,user_id,rate,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                     (kind, amount, currency, category, note, person, user_id, self.rate, now().isoformat()))
-        if not self.pg: self.conn.commit()
+        sql = ("INSERT INTO transactions(kind,amount,currency,category,note,person,user_id,rate,created_at) "
+               "VALUES(?,?,?,?,?,?,?,?,?)")
+        args = (kind, amount, currency, category, note, person, user_id, self.rate, now().isoformat())
+        if self.pg:
+            cur = self.execute(sql + " RETURNING id", args)
+            return cur.fetchone()[0]
+        cur = self.execute(sql, args)
+        self.conn.commit()
+        return cur.lastrowid
     def old_scale_count(self):
         cur = self.execute("SELECT COUNT(*) FROM transactions WHERE rate > 1000")
         return cur.fetchone()[0]
@@ -116,29 +155,46 @@ class DB:
         row = cur.fetchone()
         if not row: return None
         vals = list(row) if self.pg else [row[k] for k in ("id","kind","amount","currency","category")]
-        self.execute("DELETE FROM transactions WHERE id=?", (vals[0],))
-        if not self.pg: self.conn.commit()
+        self.delete_tx(vals[0])  # حتى ينسحب شحن المحفظة المرتبط إن وُجد
         return vals
     def recent(self, limit=10):
         cur = self.execute("SELECT id,kind,amount,currency,category,note,person,created_at FROM transactions ORDER BY id DESC LIMIT ?", (limit,))
         cols = ["id","kind","amount","currency","category","note","person","created_at"]
         return [dict(zip(cols, r)) if self.pg else {c: r[c] for c in cols} for r in cur.fetchall()]
     def get_tx(self, tx_id):
-        cur = self.execute("SELECT id,kind,amount,currency,category,note,person,created_at FROM transactions WHERE id=?", (tx_id,))
+        cur = self.execute("SELECT id,kind,amount,currency,category,note,person,user_id,created_at FROM transactions WHERE id=?", (tx_id,))
         r = cur.fetchone()
         if not r: return None
-        cols = ["id","kind","amount","currency","category","note","person","created_at"]
+        cols = ["id","kind","amount","currency","category","note","person","user_id","created_at"]
         return dict(zip(cols, r)) if self.pg else {c: r[c] for c in cols}
+    def _wallet_credit_for_tx(self, tx):
+        """شحن المحفظة المرتبط بحركة عائلة، أو المطابق لها إن كان قديماً بلا ربط."""
+        cur = self.execute("SELECT id FROM wallet WHERE kind='credit' AND tx_id=? LIMIT 1", (tx["id"],))
+        row = cur.fetchone()
+        if row: return row[0]
+        if tx["category"].startswith("👧 مصروف"):
+            cur = self.execute(
+                "SELECT id FROM wallet WHERE kind='credit' AND tx_id IS NULL AND amount=? AND user_id=? "
+                "ORDER BY id DESC LIMIT 1", (tx["amount"], tx["user_id"]))
+            row = cur.fetchone()
+            return row[0] if row else None
+        return None
     def delete_tx(self, tx_id):
         tx = self.get_tx(tx_id)
         if not tx: return None
+        wid = self._wallet_credit_for_tx(tx)
+        if wid:
+            self.execute("DELETE FROM wallet WHERE id=?", (wid,))
         self.execute("DELETE FROM transactions WHERE id=?", (tx_id,))
         if not self.pg: self.conn.commit()
         return tx
     def update_amount(self, tx_id, amount):
         tx = self.get_tx(tx_id)
         if not tx: return None
+        wid = self._wallet_credit_for_tx(tx)
         self.execute("UPDATE transactions SET amount=? WHERE id=?", (amount, tx_id))
+        if wid:
+            self.execute("UPDATE wallet SET amount=? WHERE id=?", (amount, wid))
         if not self.pg: self.conn.commit()
         return self.get_tx(tx_id)
     def rows_between(self, start, end):
