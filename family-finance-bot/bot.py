@@ -21,7 +21,7 @@ MENU = ReplyKeyboardMarkup(
      ["📊 تقرير اليوم", "📅 تقرير الأسبوع", "🗓 تقرير الشهر"],
      ["💱 سعر الصرف", "🎯 الميزانية", "↩️ تراجع"],
      ["🧾 الحركات", "📤 تصدير Excel", "❓ مساعدة"],
-     [f"👧 محفظة {DAUGHTER_NAME}"]], resize_keyboard=True)
+     [f"👧 محفظة {DAUGHTER_NAME}", "🔁 المتكررة"]], resize_keyboard=True)
 DAUGHTER_MENU = ReplyKeyboardMarkup(
     [["💸 صرفت", "👛 رصيدي وحركاتي"],
      ["↩️ تراجع", "❓ مساعدة"]], resize_keyboard=True)
@@ -464,6 +464,143 @@ async def daughter_undo(update, ctx):
     else:
         await update.message.reply_text("ما في صرف مسجل إلك لأتراجع عنه 🤷", reply_markup=DAUGHTER_MENU)
 
+
+# ---------- المصاريف المتكررة وتنبيه الاستحقاق ----------
+R_NAME, R_AMOUNT, R_CUR, R_CAT, R_FREQ, R_DAY = range(20, 26)
+WEEKDAYS_AR = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
+def recurring_line(r):
+    shown = fmt_syp(r["amount"]) if r["currency"] == "SYP" else fmt_usd(r["amount"])
+    when = f"كل شهر يوم {r['day']}" if r["freq"] == "monthly" else f"كل {WEEKDAYS_AR[r['day']]}"
+    icon = "🟢" if r["kind"] == "income" else "🔴"
+    return f"{icon} {r['name']}: {shown} {r['category']} — {when} (الاستحقاق الجاي: {r['next_due']})"
+async def recurring_menu(update, ctx):
+    if not await guard(update): return
+    rows = db.recurring_list()
+    lines = ["🔁 المصاريف والدخل المتكرر", ""]
+    kb = [[InlineKeyboardButton("➕ أضف متكررة جديدة", callback_data="radd:0")]]
+    if rows:
+        for i, r in enumerate(rows, 1):
+            lines.append(f"{i}. {recurring_line(r)}")
+            kb.append([InlineKeyboardButton(f"🗑 حذف {i}", callback_data=f"rdel:{r['id']}")])
+        lines.append("\nبنبّهك قبل الاستحقاق بيومين، وبكبسة وحدة بيتسجل ✅")
+    else:
+        lines.append("ما في شي متكرر بعد. أضف إيجار، اشتراك، قسط، راتب، أو مصروف سالي الأسبوعي 👇")
+    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(kb))
+async def recurring_cb(update, ctx):
+    q = update.callback_query; await q.answer()
+    if not allowed(update): return ConversationHandler.END
+    action, rid = q.data.split(":")
+    if action == "rdel":
+        r = db.recurring_delete(int(rid))
+        await q.edit_message_text(f"🗑 انحذفت المتكررة: {r['name']}" if r else "ما عادت موجودة 🤷")
+        return ConversationHandler.END
+    if action in ("rpay", "rskip"):
+        r = db.recurring_get(int(rid))
+        if not r:
+            await q.edit_message_text("هالمتكررة ما عادت موجودة 🤷"); return ConversationHandler.END
+        if action == "rpay":
+            db.add(r["kind"], r["amount"], r["currency"], r["category"], r["name"], person(update), update.effective_user.id)
+            extra = ""
+            if DAUGHTER_NAME in r["category"]:
+                db.wallet_add("credit", r["amount"], "👧 مصروف", r["name"], person(update), update.effective_user.id)
+                extra = f"\n👛 انضاف لمحفظة {DAUGHTER_NAME}، صار رصيدها {fmt_syp(db.wallet_balance())}"
+                if DAUGHTER_ID:
+                    try: await ctx.bot.send_message(DAUGHTER_ID, f"🎉 وصلك مصروفك {fmt_syp(r['amount'])}! صار رصيدك {fmt_syp(db.wallet_balance())}")
+                    except Exception: pass
+            nd = db.recurring_advance(r["id"])
+            await q.edit_message_text(f"✅ تسجّلت: {recurring_line(r)}{extra}\n🔁 الاستحقاق الجاي: {nd}")
+        else:
+            nd = db.recurring_advance(r["id"])
+            await q.edit_message_text(f"⏭ تخطينا هالمرة: {r['name']}\n🔁 الاستحقاق الجاي: {nd}")
+        return ConversationHandler.END
+    # radd
+    ctx.user_data["rec"] = {}
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔴 مصروف", callback_data="rkind:expense"),
+                                InlineKeyboardButton("🟢 دخل", callback_data="rkind:income")]])
+    await q.edit_message_text("شو نوعها؟", reply_markup=kb)
+    return R_NAME
+async def recurring_kind(update, ctx):
+    q = update.callback_query; await q.answer()
+    ctx.user_data["rec"] = {"kind": q.data.split(":")[1]}
+    await q.edit_message_text("📝 شو اسمها؟ (مثال: إيجار البيت / اشتراك إنترنت / مصروف سالي)")
+    return R_NAME
+async def recurring_name(update, ctx):
+    if "kind" not in ctx.user_data.get("rec", {}):
+        await update.message.reply_text("بلّش من زر 🔁 المتكررة 👇", reply_markup=MENU)
+        return ConversationHandler.END
+    ctx.user_data["rec"]["name"] = update.message.text.strip()
+    await update.message.reply_text("💵 قديش المبلغ؟ (مثال: 5000)")
+    return R_AMOUNT
+async def recurring_amount(update, ctx):
+    try:
+        amount = float(update.message.text.replace(",", "").replace("٬", ""))
+        assert amount > 0
+    except Exception:
+        await update.message.reply_text("⚠️ اكتب رقم صحيح، مثال: 5000"); return R_AMOUNT
+    ctx.user_data["rec"]["amount"] = amount
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🇸🇾 ليرة سورية", callback_data="rcur:SYP"),
+                                InlineKeyboardButton("🇺🇸 دولار", callback_data="rcur:USD")]])
+    await update.message.reply_text("بأي عملة؟", reply_markup=kb)
+    return R_CUR
+async def recurring_cur(update, ctx):
+    q = update.callback_query; await q.answer()
+    ctx.user_data["rec"]["currency"] = q.data.split(":")[1]
+    cats = EXPENSE_CATS if ctx.user_data["rec"]["kind"] == "expense" else INCOME_CATS
+    if ctx.user_data["rec"]["kind"] == "expense":
+        cats = cats + [f"👧 مصروف {DAUGHTER_NAME}"]
+    rows = [[InlineKeyboardButton(c, callback_data=f"rcat:{c}")] for c in cats]
+    await q.edit_message_text("شو التصنيف؟", reply_markup=InlineKeyboardMarkup(rows))
+    return R_CAT
+async def recurring_cat(update, ctx):
+    q = update.callback_query; await q.answer()
+    ctx.user_data["rec"]["category"] = q.data.split(":", 1)[1]
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🗓 كل شهر", callback_data="rfreq:monthly"),
+                                InlineKeyboardButton("📅 كل أسبوع", callback_data="rfreq:weekly")]])
+    await q.edit_message_text("كل قديش بتتكرر؟", reply_markup=kb)
+    return R_FREQ
+async def recurring_freq(update, ctx):
+    q = update.callback_query; await q.answer()
+    freq = q.data.split(":")[1]
+    ctx.user_data["rec"]["freq"] = freq
+    if freq == "weekly":
+        rows = [[InlineKeyboardButton(WEEKDAYS_AR[i], callback_data=f"rday:{i}")] for i in range(7)]
+        await q.edit_message_text("أي يوم بالأسبوع؟", reply_markup=InlineKeyboardMarkup(rows))
+        return R_DAY
+    await q.edit_message_text("أي يوم بالشهر؟ اكتب رقم من 1 لـ 28 (مثال: 1)")
+    return R_DAY
+async def recurring_day(update, ctx):
+    rec = ctx.user_data.get("rec", {})
+    if update.callback_query:
+        q = update.callback_query; await q.answer()
+        day = int(q.data.split(":")[1])
+    else:
+        try:
+            day = int(update.message.text.strip()); assert 1 <= day <= 28
+        except Exception:
+            await update.message.reply_text("⚠️ اكتب رقم يوم من 1 لـ 28"); return R_DAY
+    ctx.user_data.pop("rec", None)
+    nd = db.recurring_add(rec["name"], rec["kind"], rec["amount"], rec["currency"], rec["category"], rec["freq"], day)
+    r = db.recurring_list()[-1]
+    text = f"✅ انضافت متكررة:\n{recurring_line(r)}\nبنبّهك قبل الاستحقاق بيومين 🔔"
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text)
+    else:
+        await update.message.reply_text(text, reply_markup=MENU)
+    return ConversationHandler.END
+async def recurring_due_job(ctx):
+    """تنبيه الاستحقاق: قبل بيومين أو يوم الاستحقاق أو إذا فات، مرة وحدة لكل استحقاق."""
+    for r in db.recurring_due_soon(2):
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ سجّلها", callback_data=f"rpay:{r['id']}"),
+                                    InlineKeyboardButton("⏭ تخطي هالمرة", callback_data=f"rskip:{r['id']}")]])
+        text = f"🔔 استحقاق قريب:\n{recurring_line(r)}"
+        sent = 0
+        for uid in ALLOWED:
+            try:
+                await ctx.bot.send_message(uid, text, reply_markup=kb); sent += 1
+            except Exception: pass
+        if sent or not ALLOWED:
+            db.recurring_mark_notified(r["id"])
+
 # ---------- التقارير التلقائية ----------
 TITLES = {"day": "🌙 تقرير اليوم", "week": "📅 تقرير الأسبوع", "month": "🗓 تقرير الشهر الماضي"}
 async def send_report(ctx, kind, title=None, ref=None, marker=None):
@@ -525,6 +662,18 @@ def main():
                 W_NOTE: [MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_note)]},
         fallbacks=[CommandHandler("cancel", cancel)])
     app.add_handler(wconv)
+    rconv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(recurring_cb, pattern="^(radd|rdel|rpay|rskip):")],
+        states={R_NAME: [CallbackQueryHandler(recurring_kind, pattern="^rkind:"),
+                         MessageHandler(filters.TEXT & ~filters.COMMAND, recurring_name)],
+                R_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, recurring_amount)],
+                R_CUR: [CallbackQueryHandler(recurring_cur, pattern="^rcur:")],
+                R_CAT: [CallbackQueryHandler(recurring_cat, pattern="^rcat:")],
+                R_FREQ: [CallbackQueryHandler(recurring_freq, pattern="^rfreq:")],
+                R_DAY: [CallbackQueryHandler(recurring_day, pattern="^rday:"),
+                        MessageHandler(filters.TEXT & ~filters.COMMAND, recurring_day)]},
+        fallbacks=[CommandHandler("cancel", cancel)])
+    app.add_handler(rconv)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("myid", myid_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -550,12 +699,15 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^❓ مساعدة$"), help_cmd))
     app.add_handler(MessageHandler(filters.Regex(r"^👧 محفظة .+$"), wallet_menu))  # أي إملاء قديم للزر بيشتغل
     app.add_handler(MessageHandler(filters.Regex("^👛 رصيدي وحركاتي$"), wallet_list_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^🔁 المتكررة$"), recurring_menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, quick_text))
     jq = app.job_queue
     jq.run_daily(daily_job, time=time(21, 0, tzinfo=TZ))
     jq.run_daily(weekly_job, time=time(21, 5, tzinfo=TZ), days=(4,))  # الجمعة
     jq.run_daily(monthly_job, time=time(9, 0, tzinfo=TZ))
     jq.run_daily(update_rate_job, time=time(8, 0, tzinfo=TZ))
+    jq.run_daily(recurring_due_job, time=time(9, 0, tzinfo=TZ))
+    jq.run_once(recurring_due_job, when=8)
     jq.run_once(update_rate_job, when=3)
     jq.run_once(catch_up_reports, when=5)
     # على Render المجاني: Web Service + webhook (بينام عند الخمول وبيصحى على أول رسالة)

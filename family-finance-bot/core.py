@@ -9,6 +9,19 @@ INCOME_CATS  = ["💼 راتب","🛠 عمل إضافي","🎁 هدية","💱 �
 
 def now(): return datetime.now(TZ)
 
+def next_due_date(freq, day, from_date):
+    """أقرب استحقاق من from_date (شاملاً) أو بعده.
+    monthly: day = يوم الشهر 1-28. weekly: day = يوم الأسبوع (الاثنين=0 ... الأحد=6)."""
+    if freq == "weekly":
+        delta = (day - from_date.weekday()) % 7
+        return from_date + timedelta(days=delta)
+    day = max(1, min(28, day))
+    cand = from_date.replace(day=day)
+    if cand >= from_date:
+        return cand
+    y, m = (from_date.year + 1, 1) if from_date.month == 12 else (from_date.year, from_date.month + 1)
+    return date(y, m, day)
+
 class DB:
     """SQLite محلياً، وPostgres (Neon) عند وجود DATABASE_URL."""
     def __init__(self, path="finance.db", url=None):
@@ -112,6 +125,64 @@ class DB:
         self.execute("DELETE FROM wallet WHERE id=?", (r["id"],))
         if not self.pg: self.conn.commit()
         return r
+    # ---- مصاريف/دخل متكرر مع تنبيه استحقاق ----
+    def _init_recurring(self):
+        idcol = "SERIAL PRIMARY KEY" if self.pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+        self.execute(f"""CREATE TABLE IF NOT EXISTS recurring(
+            id {idcol}, name TEXT, kind TEXT, amount REAL, currency TEXT, category TEXT,
+            freq TEXT, day INTEGER, next_due TEXT, last_notified TEXT)""")
+        if not self.pg: self.conn.commit()
+    def recurring_add(self, name, kind, amount, currency, category, freq, day):
+        self._init_recurring()
+        nd = next_due_date(freq, day, now().date())
+        self.execute("INSERT INTO recurring(name,kind,amount,currency,category,freq,day,next_due,last_notified) VALUES(?,?,?,?,?,?,?,?,?)",
+                     (name, kind, amount, currency, category, freq, day, nd.isoformat(), ""))
+        if not self.pg: self.conn.commit()
+        return nd
+    def recurring_list(self):
+        self._init_recurring()
+        cur = self.execute("SELECT * FROM recurring ORDER BY next_due")
+        cols = [d[0] for d in cur.description]
+        return [dict(zip(cols, r)) if self.pg else dict(r) for r in cur.fetchall()]
+    def recurring_get(self, rid):
+        self._init_recurring()
+        cur = self.execute("SELECT * FROM recurring WHERE id=?", (rid,))
+        row = cur.fetchone()
+        if not row: return None
+        cols = [d[0] for d in cur.description]
+        return dict(zip(cols, row)) if self.pg else dict(row)
+    def recurring_delete(self, rid):
+        self._init_recurring()
+        r = self.recurring_get(rid)
+        if r:
+            self.execute("DELETE FROM recurring WHERE id=?", (rid,))
+            if not self.pg: self.conn.commit()
+        return r
+    def recurring_advance(self, rid):
+        """بعد التسجيل أو التخطي: الاستحقاق الجاي."""
+        r = self.recurring_get(rid)
+        if not r: return None
+        from datetime import date as _date
+        cur_due = _date.fromisoformat(r["next_due"])
+        nd = next_due_date(r["freq"], r["day"], cur_due + timedelta(days=1))
+        self.execute("UPDATE recurring SET next_due=?, last_notified='' WHERE id=?", (nd.isoformat(), rid))
+        if not self.pg: self.conn.commit()
+        return nd
+    def recurring_due_soon(self, within_days=2):
+        """اللي استحقاقها اليوم أو خلال يومين أو فات وما تنبّهنا عنها لهالاستحقاق."""
+        today = now().date()
+        out = []
+        for r in self.recurring_list():
+            from datetime import date as _date
+            due = _date.fromisoformat(r["next_due"])
+            if due <= today + timedelta(days=within_days) and r["last_notified"] != r["next_due"]:
+                out.append(r)
+        return out
+    def recurring_mark_notified(self, rid):
+        r = self.recurring_get(rid)
+        if r:
+            self.execute("UPDATE recurring SET last_notified=? WHERE id=?", (r["next_due"], rid))
+            if not self.pg: self.conn.commit()
     def get_setting(self, key, default=None):
         cur = self.execute("SELECT value FROM settings WHERE key=?", (key,))
         row = cur.fetchone()
