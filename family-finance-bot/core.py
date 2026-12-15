@@ -76,10 +76,15 @@ class DB:
         return {"transactions": len(rows), "settings": len(settings), "verified": check}
     # ---- محفظة مصروف البنت (بالليرة الجديدة، منفصلة عن حسابات العائلة) ----
     def wallet_add(self, kind, amount, category, note, by_person, user_id, tx_id=None):
-        cur = self.execute("INSERT INTO wallet(kind,amount,category,note,by_person,user_id,created_at,tx_id) VALUES(?,?,?,?,?,?,?,?)",
-                     (kind, amount, category, note, by_person, user_id, now().isoformat(), tx_id))
-        if not self.pg: self.conn.commit()
-        return cur.lastrowid if not self.pg else None
+        sql = ("INSERT INTO wallet(kind,amount,category,note,by_person,user_id,created_at,tx_id) "
+               "VALUES(?,?,?,?,?,?,?,?)")
+        args = (kind, amount, category, note, by_person, user_id, now().isoformat(), tx_id)
+        if self.pg:
+            cur = self.execute(sql + " RETURNING id", args)
+            return cur.fetchone()[0]
+        cur = self.execute(sql, args)
+        self.conn.commit()
+        return cur.lastrowid
     def wallet_get(self, wallet_id):
         cur = self.execute("SELECT * FROM wallet WHERE id=?", (wallet_id,))
         row = cur.fetchone()
