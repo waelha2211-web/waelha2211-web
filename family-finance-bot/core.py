@@ -73,6 +73,8 @@ def fmt_usd(v): return f"${v:,.2f}"
 
 def period_bounds(kind, ref=None):
     ref = ref or now()
+    if not isinstance(ref, datetime):
+        ref = datetime.combine(ref, datetime.min.time(), TZ)
     if kind == "day":
         s = ref.replace(hour=0,minute=0,second=0,microsecond=0); return s, s+timedelta(days=1), "اليوم"
     if kind == "week":  # الأسبوع يبدأ الجمعة
@@ -83,8 +85,8 @@ def period_bounds(kind, ref=None):
     e = (s+timedelta(days=32)).replace(day=1)
     return s, e, "هالشهر"
 
-def report(db, kind):
-    s, e, label = period_bounds(kind)
+def report(db, kind, ref=None):
+    s, e, label = period_bounds(kind, ref)
     rows = db.rows_between(s, e)
     rate = db.rate
     inc = sum(to_syp(r["amount"], r["currency"], r["rate"]) for r in rows if r["kind"]=="income")
@@ -130,6 +132,36 @@ def report(db, kind):
         pct = exp/budget*100
         lines.append(f"🎯 ميزانية الشهر: {fmt_syp(exp)} من {fmt_syp(budget)} ({pct:.0f}%)" + (" 🚨 تجاوزنا الميزانية!" if pct>100 else " ⚠️ قربنا من الحد" if pct>=80 else " ✅ ضمن الحد"))
     return "\n".join(lines)
+
+def missed_reports(current, last_sent):
+    """تقارير فات موعدها لأن الخدمة المجانية كانت نائمة.
+
+    last_sent: {"day": "2026-12-15", "week": "2026-12-18", "month": "2026-12"}
+    ترجع [(kind, ref, marker)] — ref تاريخ داخل الفترة المطلوب تقريرها،
+    وmarker ما يُحفظ بعد الإرسال لمنع التكرار. لا نرسل تقارير قديمة جداً.
+    """
+    from datetime import time as _time
+    out = []
+    # اليومي 21:00 — يُعوَّض حتى ظهر اليوم التالي
+    due_day = current.date() if current.time() >= _time(21, 0) else current.date() - timedelta(days=1)
+    if last_sent.get("day") != due_day.isoformat() and ("day" in last_sent or due_day == current.date()) and current < datetime.combine(due_day + timedelta(days=1), _time(12, 0), TZ):
+        out.append(("day", datetime.combine(due_day, _time(12, 0), TZ), due_day.isoformat()))
+    # الأسبوعي الجمعة 21:05 — يُعوَّض خلال يومين
+    days_since_friday = (current.weekday() - 4) % 7
+    friday = current.date() - timedelta(days=days_since_friday)
+    if days_since_friday == 0 and current.time() < _time(21, 5):
+        friday -= timedelta(days=7)
+    if last_sent.get("week") != friday.isoformat() and ("week" in last_sent or friday == current.date()) and current < datetime.combine(friday + timedelta(days=2), _time(21, 5), TZ):
+        out.append(("week", datetime.combine(friday, _time(12, 0), TZ), friday.isoformat()))
+    # الشهري أول الشهر 09:00 عن الشهر الماضي — يُعوَّض خلال 3 أيام
+    first = current.date().replace(day=1)
+    if current.day == 1 and current.time() < _time(9, 0):
+        first = (first - timedelta(days=1)).replace(day=1)
+    prev_month_ref = first - timedelta(days=1)
+    marker = f"{prev_month_ref.year:04d}-{prev_month_ref.month:02d}"
+    if last_sent.get("month") != marker and ("month" in last_sent or first == current.date()) and current < datetime.combine(first + timedelta(days=3), _time(9, 0), TZ):
+        out.append(("month", datetime.combine(prev_month_ref, _time(12, 0), TZ), marker))
+    return out
 
 NUM_WORDS = {"ألف":1000,"الف":1000,"مليون":1000000}
 def parse_quick(text):
