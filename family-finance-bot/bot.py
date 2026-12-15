@@ -243,7 +243,7 @@ async def undo_cmd(update, ctx):
 def tx_line(r):
     shown = fmt_syp(r["amount"]) if r["currency"] == "SYP" else fmt_usd(r["amount"])
     icon = "🟢" if r["kind"] == "income" else "🔴"
-    return f"{icon} {shown} {r['category']}" + (f" — {r['note']}" if r["note"] else "") + f" ({r['person']}، {r['created_at'][5:16].replace('T',' ')})"
+    return f"{icon} {shown} {r['category']}" + (f" — {r['note']}" if r["note"] else "") + f" ({ar_name(r['person'])}، {r['created_at'][5:16].replace('T',' ')})"
 async def list_cmd(update, ctx):
     if not await guard(update): return
     rows = db.recent(10)
@@ -314,7 +314,7 @@ async def export_cmd(update, ctx):
     for r in rows:
         syp = r["amount"] * r["rate"] if r["currency"] == "USD" else r["amount"]
         w.writerow([r["created_at"][:16], "دخل" if r["kind"]=="income" else "مصروف",
-                    r["amount"], r["currency"], round(syp), r["category"], r["note"], r["person"]])
+                    r["amount"], "دولار" if r["currency"]=="USD" else "ليرة", round(syp), r["category"], r["note"], ar_name(r["person"])])
     data = ("﻿" + buf.getvalue()).encode("utf-8")
     await update.message.reply_document(io.BytesIO(data), filename=f"مصاريف-{now():%Y-%m}.csv",
                                         caption="📤 حركات هالشهر (بيفتح بـ Excel)")
