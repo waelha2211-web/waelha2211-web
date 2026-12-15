@@ -1,2 +1,2 @@
-python-telegram-bot[job-queue,webhooks]>=21
+python-telegram-bot[job-queue,webhooks]>=22.7
 psycopg[binary]>=3.1
