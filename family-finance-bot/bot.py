@@ -309,22 +309,67 @@ async def export_cmd(update, ctx):
     await update.message.reply_document(io.BytesIO(data), filename=f"مصاريف-{now():%Y-%m}.csv",
                                         caption="📤 حركات هالشهر (بيفتح بـ Excel)")
 
+def ignored_lines(text, rows):
+    """أسطر برسالة متعددة الأسطر ما فيها مبلغ مفهوم، حتى ما تضيع بصمت."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    header = 1 if lines and lines[0] in ("صرفت", "مصروف", "دفعت", "اشتريت", "دخل", "قبضت", "استلمت") else 0
+    return max(0, len(lines) - header - len(rows))
+
+def batch_undo_kb(ctx, kind, ids):
+    """زر تراجع عن دفعة أسطر كاملة دفعة وحدة، بدل حذف كل حركة لحالها."""
+    ctx.user_data["pending_batch"] = {"kind": kind, "ids": ids}
+    return InlineKeyboardMarkup([[InlineKeyboardButton(
+        f"↩️ تراجع عن الكل ({len(ids)})", callback_data="bundo:0")]])
+
+async def batch_undo_cb(update, ctx):
+    q = update.callback_query; await q.answer()
+    pending = ctx.user_data.pop("pending_batch", None)
+    if not pending:
+        await q.edit_message_text("هالدفعة ما عادت قابلة للتراجع من هون، احذف الحركات من «الحركات» إذا لزم 🤷")
+        return
+    gone = 0
+    if pending["kind"] == "wallet":
+        if not is_daughter(update): return
+        for wid in pending["ids"]:
+            if db.wallet_delete(wid): gone += 1
+        bal = db.wallet_balance()
+        await q.edit_message_text(f"↩️ انحذف {gone} صرف من الدفعة\n👛 صار رصيدك: {fmt_syp(bal)}")
+        for uid in ALLOWED:
+            try: await ctx.bot.send_message(uid, f"↩️ {DAUGHTER_NAME} تراجعت عن دفعة {gone} صرف\n👛 باقي معها: {fmt_syp(bal)}")
+            except Exception: pass
+        return
+    if not allowed(update): return
+    for tx_id in pending["ids"]:
+        if db.delete_tx(tx_id): gone += 1
+    await q.edit_message_text(f"↩️ انحذفت الدفعة كلها ({gone} حركة)")
+    for uid in ALLOWED:
+        if uid != update.effective_user.id:
+            try: await ctx.bot.send_message(uid, f"↩️ {person(update)} تراجع عن دفعة {gone} حركة")
+            except Exception: pass
+
 async def quick_text(update, ctx):
     text = update.message.text
     if is_daughter(update):
         rows = parse_multi(text, wallet=True)
         if rows:
-            lines = []
+            lines, ids, total = [], [], 0
             for kind, amount, currency, category, note in rows:
                 amt = amount * db.rate if currency == "USD" else amount
-                db.wallet_add("debit", amt, category, note, person(update), update.effective_user.id)
+                total += amt
+                ids.append(db.wallet_add("debit", amt, category, note, person(update), update.effective_user.id))
                 lines.append(f"💸 {fmt_syp(amt)} {category}" + (f" — {note}" if note else ""))
             bal = db.wallet_balance()
+            extra = ""
+            if ignored_lines(text, rows):
+                extra += f"\n⚠️ في {ignored_lines(text, rows)} سطر ما فهمته وما تسجّل، راجعيه"
+            if bal < 0:
+                extra += "\n⚠️ صار رصيدك بالسالب"
             await update.message.reply_text(
-                f"✅ تسجّل {len(rows)} صرف:\n" + "\n".join(lines) + f"\n👛 باقي معك: {fmt_syp(bal)}",
-                reply_markup=DAUGHTER_MENU)
+                f"✅ تسجّل {len(rows)} صرف بمجموع {fmt_syp(total)}:\n" + "\n".join(lines)
+                + f"\n👛 باقي معك: {fmt_syp(bal)}" + extra,
+                reply_markup=batch_undo_kb(ctx, "wallet", ids) if len(ids) > 1 else DAUGHTER_MENU)
             for uid in ALLOWED:
-                try: await ctx.bot.send_message(uid, f"💸 {DAUGHTER_NAME} سجّلت {len(rows)} صرف بمجموع {fmt_syp(sum(r[1] for r in rows))}\n👛 باقي معها: {fmt_syp(bal)}")
+                try: await ctx.bot.send_message(uid, f"💸 {DAUGHTER_NAME} سجّلت {len(rows)} صرف بمجموع {fmt_syp(total)}\n👛 باقي معها: {fmt_syp(bal)}")
                 except Exception: pass
         else:
             await update.message.reply_text(
@@ -336,12 +381,15 @@ async def quick_text(update, ctx):
     if "\n" in text.strip():
         rows = parse_multi(text)
         if rows:
-            lines = []
+            lines, ids = [], []
             for kind, amount, currency, category, note in rows:
-                db.add(kind, amount, currency, category, note, person(update), update.effective_user.id)
+                ids.append(db.add(kind, amount, currency, category, note, person(update), update.effective_user.id))
                 shown = fmt_syp(amount) if currency == "SYP" else fmt_usd(amount)
                 lines.append(f"{'🟢' if kind=='income' else '🔴'} {shown} {category}" + (f" — {note}" if note else ""))
-            await update.message.reply_text(f"✅ تسجّل {len(rows)} حركة:\n" + "\n".join(lines), reply_markup=MENU)
+            extra = f"\n⚠️ في {ignored_lines(text, rows)} سطر ما فهمته وما تسجّل، راجعه" if ignored_lines(text, rows) else ""
+            await update.message.reply_text(
+                f"✅ تسجّل {len(rows)} حركة:\n" + "\n".join(lines) + extra,
+                reply_markup=batch_undo_kb(ctx, "tx", ids) if len(ids) > 1 else MENU)
             for uid in ALLOWED:
                 if uid != update.effective_user.id:
                     try: await ctx.bot.send_message(uid, f"🔔 {person(update)} سجّل {len(rows)} حركة:\n" + "\n".join(lines))
@@ -981,6 +1029,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^👛 رصيدي وحركاتي$"), wallet_list_cmd))
     app.add_handler(MessageHandler(filters.Regex("^🔁 المتكررة$"), recurring_menu))
     app.add_handler(MessageHandler(filters.Regex("^🐷 الادخار$"), goals_menu))
+    app.add_handler(CallbackQueryHandler(batch_undo_cb, pattern="^bundo:"))
     app.add_handler(CallbackQueryHandler(voice_cb, pattern="^(vok|vno):"))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, quick_text))
