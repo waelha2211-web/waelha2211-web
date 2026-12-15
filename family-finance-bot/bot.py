@@ -166,14 +166,18 @@ async def budget_cmd(update, ctx):
     if not await guard(update): return
     if ctx.args:
         try:
-            db.set_setting("monthly_budget", float(ctx.args[0].replace(",", "")))
-            await update.message.reply_text(f"🎯 ميزانية الشهر: {fmt_syp(float(db.get_setting('monthly_budget')))}", reply_markup=MENU)
+            budget = float(ctx.args[0].replace(",", ""))
+            assert budget > 0
+            db.set_setting("monthly_budget", budget)
+            await update.message.reply_text(
+                f"🎯 ميزانية الشهر: {fmt_syp(budget)} جديدة (≈ {fmt_usd(budget / db.rate)})",
+                reply_markup=MENU)
             return
-        except ValueError: pass
+        except (ValueError, AssertionError): pass
     cur = float(db.get_setting("monthly_budget", "0") or 0)
     await update.message.reply_text(
-        (f"🎯 ميزانية هالشهر: {fmt_syp(cur)}\n" if cur else "ما حددنا ميزانية بعد.\n") +
-        "لتحديدها اكتب: /budget 3000000")
+        (f"🎯 ميزانية هالشهر: {fmt_syp(cur)} جديدة (≈ {fmt_usd(cur / db.rate)})\n" if cur else "ما حددنا ميزانية بعد.\n") +
+        "لتحديدها بالليرة الجديدة اكتب مثلاً: /budget 30000")
 async def undo_cmd(update, ctx):
     if not await guard(update): return
     gone = db.delete_last(update.effective_user.id)
