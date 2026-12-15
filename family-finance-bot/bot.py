@@ -21,7 +21,7 @@ MENU = ReplyKeyboardMarkup(
      ["📊 تقرير اليوم", "📅 تقرير الأسبوع", "🗓 تقرير الشهر"],
      ["💱 سعر الصرف", "🎯 الميزانية", "↩️ تراجع"],
      ["🧾 الحركات", "📤 تصدير Excel", "❓ مساعدة"],
-     [f"👧 محفظة {DAUGHTER_NAME}", "🔁 المتكررة"]], resize_keyboard=True)
+     [f"👧 محفظة {DAUGHTER_NAME}", "🔁 المتكررة", "🐷 الادخار"]], resize_keyboard=True)
 DAUGHTER_MENU = ReplyKeyboardMarkup(
     [["💸 صرفت", "👛 رصيدي وحركاتي"],
      ["↩️ تراجع", "❓ مساعدة"]], resize_keyboard=True)
@@ -601,6 +601,83 @@ async def recurring_due_job(ctx):
         if sent or not ALLOWED:
             db.recurring_mark_notified(r["id"])
 
+
+# ---------- أهداف الادخار ----------
+G_NAME, G_TARGET, G_AMOUNT = range(30, 33)
+def goal_line(g):
+    pct = min(100, g["saved"] / g["target"] * 100) if g["target"] else 0
+    bar = "█" * int(pct // 10) + "░" * (10 - int(pct // 10))
+    left = max(0, g["target"] - g["saved"])
+    return (f"🐷 {g['name']}: {fmt_syp(g['saved'])} من {fmt_syp(g['target'])} ({pct:.0f}%) {bar}"
+            + (f"\n   باقي {fmt_syp(left)}" if left else "\n   🎉 وصلنا للهدف!"))
+async def goals_menu(update, ctx):
+    if not await guard(update): return
+    goals = db.goals_list()
+    lines = ["🐷 أهداف الادخار", ""]
+    kb = [[InlineKeyboardButton("➕ هدف جديد", callback_data="gadd:0")]]
+    if goals:
+        for i, g in enumerate(goals, 1):
+            lines.append(f"{i}. {goal_line(g)}")
+            kb.append([InlineKeyboardButton(f"💰 حط بالحصالة {i}", callback_data=f"gdep:{g['id']}"),
+                       InlineKeyboardButton(f"🗑 حذف {i}", callback_data=f"gdel:{g['id']}")])
+        lines.append("\nالحط بالحصالة بينحسب مصروف ادخار بالعائلة، حتى يضل حسابكم مضبوط.")
+    else:
+        lines.append("ما في أهداف بعد. اعمل هدف لرحلة، جهاز، أو مبلغ طوارئ 👇")
+    await update.message.reply_text("\n".join(lines), reply_markup=InlineKeyboardMarkup(kb))
+async def goals_cb(update, ctx):
+    q = update.callback_query; await q.answer()
+    if not allowed(update): return ConversationHandler.END
+    action, gid = q.data.split(":")
+    if action == "gdel":
+        g = db.goal_delete(int(gid))
+        await q.edit_message_text(f"🗑 انحذف الهدف: {g['name']} (كان فيه {fmt_syp(g['saved'])})" if g else "ما عاد موجود 🤷")
+        return ConversationHandler.END
+    if action == "gdep":
+        g = db.goal_get(int(gid))
+        if not g:
+            await q.edit_message_text("هالهدف ما عاد موجود 🤷"); return ConversationHandler.END
+        ctx.user_data["goal"] = {"id": int(gid)}
+        await q.edit_message_text(f"💰 قديش بدك تحط بحصالة «{g['name']}»؟ (بالليرة الجديدة)")
+        return G_AMOUNT
+    ctx.user_data["goal"] = {}
+    await q.edit_message_text("🐷 شو اسم الهدف؟ (مثال: رحلة الصيف / لابتوب / طوارئ)")
+    return G_NAME
+async def goal_name(update, ctx):
+    ctx.user_data["goal"]["name"] = update.message.text.strip()
+    await update.message.reply_text("🎯 قديش المبلغ المستهدف؟ (بالليرة الجديدة، مثال: 50000)")
+    return G_TARGET
+async def goal_target(update, ctx):
+    try:
+        target = float(update.message.text.replace(",", "").replace("٬", ""))
+        assert target > 0
+    except Exception:
+        await update.message.reply_text("⚠️ اكتب رقم صحيح، مثال: 50000"); return G_TARGET
+    name = ctx.user_data.pop("goal")["name"]
+    db.goal_add(name, target)
+    await update.message.reply_text(f"✅ انعمل هدف ادخار:\n{goal_line(db.goals_list()[-1])}", reply_markup=MENU)
+    return ConversationHandler.END
+async def goal_amount(update, ctx):
+    try:
+        amount = float(update.message.text.replace(",", "").replace("٬", ""))
+        assert amount > 0
+    except Exception:
+        await update.message.reply_text("⚠️ اكتب رقم صحيح، مثال: 1000"); return G_AMOUNT
+    gid = ctx.user_data.pop("goal")["id"]
+    g = db.goal_deposit(gid, amount)
+    if not g:
+        await update.message.reply_text("هالهدف ما عاد موجود 🤷", reply_markup=MENU)
+        return ConversationHandler.END
+    db.add("expense", amount, "SYP", "🐷 ادخار", g["name"], person(update), update.effective_user.id)
+    done = g["saved"] >= g["target"]
+    await update.message.reply_text(
+        f"💰 انحط {fmt_syp(amount)} بحصالة «{g['name']}»\n{goal_line(g)}" + ("\n🎉🎉 مبروك، كمل الهدف!" if done else ""),
+        reply_markup=MENU)
+    for uid in ALLOWED:
+        if uid != update.effective_user.id:
+            try: await ctx.bot.send_message(uid, f"🐷 {person(update)} حط {fmt_syp(amount)} بحصالة «{g['name']}» — صارت {fmt_syp(g['saved'])} من {fmt_syp(g['target'])}")
+            except Exception: pass
+    return ConversationHandler.END
+
 # ---------- التقارير التلقائية ----------
 TITLES = {"day": "🌙 تقرير اليوم", "week": "📅 تقرير الأسبوع", "month": "🗓 تقرير الشهر الماضي"}
 async def send_report(ctx, kind, title=None, ref=None, marker=None):
@@ -609,6 +686,9 @@ async def send_report(ctx, kind, title=None, ref=None, marker=None):
         from core import period_bounds
         ms, me, _ = period_bounds("month")
         text += f"\n\n👧 محفظة {DAUGHTER_NAME}: باقي {fmt_syp(db.wallet_balance())} (صرفت هالشهر {fmt_syp(db.wallet_spent_between(ms, me))})"
+    goals = db.goals_list()
+    if goals:
+        text += "\n\n" + "\n".join(goal_line(g) for g in goals)
     sent = 0
     for uid in ALLOWED:
         try:
@@ -674,6 +754,13 @@ def main():
                         MessageHandler(filters.TEXT & ~filters.COMMAND, recurring_day)]},
         fallbacks=[CommandHandler("cancel", cancel)])
     app.add_handler(rconv)
+    gconv = ConversationHandler(
+        entry_points=[CallbackQueryHandler(goals_cb, pattern="^(gadd|gdep|gdel):")],
+        states={G_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, goal_name)],
+                G_TARGET: [MessageHandler(filters.TEXT & ~filters.COMMAND, goal_target)],
+                G_AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, goal_amount)]},
+        fallbacks=[CommandHandler("cancel", cancel)])
+    app.add_handler(gconv)
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("myid", myid_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
@@ -700,6 +787,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(r"^👧 محفظة .+$"), wallet_menu))  # أي إملاء قديم للزر بيشتغل
     app.add_handler(MessageHandler(filters.Regex("^👛 رصيدي وحركاتي$"), wallet_list_cmd))
     app.add_handler(MessageHandler(filters.Regex("^🔁 المتكررة$"), recurring_menu))
+    app.add_handler(MessageHandler(filters.Regex("^🐷 الادخار$"), goals_menu))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, quick_text))
     jq = app.job_queue
     jq.run_daily(daily_job, time=time(21, 0, tzinfo=TZ))
