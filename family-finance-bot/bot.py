@@ -515,7 +515,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex("^🧾 الحركات$"), list_cmd))
     app.add_handler(MessageHandler(filters.Regex("^📤 تصدير Excel$"), export_cmd))
     app.add_handler(MessageHandler(filters.Regex("^❓ مساعدة$"), help_cmd))
-    app.add_handler(MessageHandler(filters.Regex(f"^👧 محفظة {DAUGHTER_NAME}$"), wallet_menu))
+    app.add_handler(MessageHandler(filters.Regex(r"^👧 محفظة .+$"), wallet_menu))  # أي إملاء قديم للزر بيشتغل
     app.add_handler(MessageHandler(filters.Regex("^👛 رصيدي وحركاتي$"), wallet_list_cmd))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, quick_text))
     jq = app.job_queue
