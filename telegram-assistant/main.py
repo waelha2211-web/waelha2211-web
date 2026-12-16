@@ -188,8 +188,21 @@ CLOUDFLARE_WHISPER_LANGUAGE = os.getenv("CLOUDFLARE_WHISPER_LANGUAGE", "ar").str
 VOICE_TRANSCRIPTION_TIMEOUT_SECONDS = positive_seconds(
     "VOICE_TRANSCRIPTION_TIMEOUT_SECONDS", 90
 )
+# When Cloudflare is unconfigured or its shared daily quota is spent,
+# transcription falls back to Gemini (already configured for chat) so voice
+# notes keep working instead of stopping with the quota.
+GEMINI_TRANSCRIPTION_MODEL = os.getenv("GEMINI_TRANSCRIPTION_MODEL", "").strip()
+GEMINI_TRANSCRIPTION_PROMPT = (
+    "فرّغ هذا التسجيل الصوتي العربي حرفياً كما قيل تماماً، "
+    "وأعد النص المفرّغ فقط دون أي شرح أو مقدمة أو علامات اقتباس."
+)
 VOICE_NOT_CONFIGURED_TEXT = (
-    "تفريغ الصوت غير مفعّل عندي حالياً، لأنه يحتاج إعداد Cloudflare. "
+    "تفريغ الصوت غير مفعّل عندي حالياً، لأنه يحتاج إعداد Cloudflare أو Gemini. "
+    "اكتبلي رسالتك كتابة وبجاوبك فوراً."
+)
+VOICE_QUOTA_TEXT = (
+    "خلصت حصة Cloudflare المجانية لليوم (هي مشتركة بين الردود السريعة والصور وتفريغ الصوت) "
+    "وبتتجدد بكرا، وحاولت التفريغ الاحتياطي عبر Gemini وما قدر هالمرة. "
     "اكتبلي رسالتك كتابة وبجاوبك فوراً."
 )
 VOICE_FAILED_TEXT = "ما قدرت اسمع الرسالة الصوتية منيح هالمرة. جرّب تعيدها أو اكتبها كتابة."
@@ -2313,7 +2326,7 @@ class TranscriptionError(Exception):
         super().__init__(status)
 
 
-async def transcribe_audio_bytes(audio_bytes, client=None):
+async def transcribe_audio_cloudflare(audio_bytes, client=None):
     """Transcribe audio on Cloudflare Workers AI (Whisper) and return text.
 
     whisper-large-v3-turbo takes the audio base64-encoded in `audio` and
@@ -2357,16 +2370,99 @@ async def transcribe_audio_bytes(audio_bytes, client=None):
             await client.aclose()
 
 
+def clean_transcript(text):
+    """Strip decoration a chat model may add around a verbatim transcript."""
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[^\n]*\n?", "", cleaned)
+        cleaned = re.sub(r"\n?```$", "", cleaned).strip()
+    cleaned = re.sub(r"^(النص المفرّغ|النص|التفريغ)\s*[:：]\s*", "", cleaned).strip()
+    if len(cleaned) >= 2 and (
+        (cleaned[0], cleaned[-1]) in {("«", "»"), ('"', '"'), ("'", "'"), ("“", "”")}
+    ):
+        cleaned = cleaned[1:-1].strip()
+    return cleaned
+
+
+async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=None):
+    """Transcribe via Gemini's audio understanding; raises TranscriptionError.
+
+    Same Interactions API shape the bot already uses for images: an inline
+    base64 media part ({"type": "audio", "data": ..., "mime_type": ...})
+    beside a text part. Telegram voice notes are OGG/Opus (audio/ogg).
+    """
+    if client is None:
+        raise TranscriptionError("not_configured")
+    model = (
+        os.getenv("GEMINI_TRANSCRIPTION_MODEL", "").strip()
+        or GEMINI_TRANSCRIPTION_MODEL
+        or GEMINI_FALLBACK_MODEL
+        or GEMINI_MODEL
+    )
+    media_type = "video" if (mime_type or "").startswith("video/") else "audio"
+    request = {
+        "model": model,
+        "input": [
+            {"type": "text", "text": GEMINI_TRANSCRIPTION_PROMPT},
+            {
+                "type": media_type,
+                "data": base64.b64encode(audio_bytes).decode("ascii"),
+                "mime_type": mime_type or "audio/ogg",
+            },
+        ],
+        "generation_config": gemini_generation_config(),
+    }
+    try:
+        result = await asyncio.wait_for(
+            create_gemini_interaction(client, **request),
+            timeout=VOICE_TRANSCRIPTION_TIMEOUT_SECONDS,
+        )
+        check_gemini_result(result)
+        text = clean_transcript(extract_response_text(result))
+    except TranscriptionError:
+        raise
+    except Exception as error:
+        raise TranscriptionError("transcription_failed") from error
+    if not text:
+        raise TranscriptionError("empty_transcript")
+    return text
+
+
+async def transcribe_audio_bytes(audio_bytes, mime_type="audio/ogg", client=None, gemini_client=None):
+    """Cloudflare Whisper first, Gemini fallback on quota/absence/failure."""
+    try:
+        return await transcribe_audio_cloudflare(audio_bytes, client=client)
+    except TranscriptionError as cloudflare_error:
+        try:
+            text = await transcribe_audio_gemini(audio_bytes, mime_type, client=gemini_client)
+        except TranscriptionError:
+            # Keep the Cloudflare reason: quota stays distinguishable from a
+            # plain failure in the message shown to the user.
+            raise cloudflare_error from None
+        logger.info("Voice status=ok provider=gemini_fallback reason=%s", cloudflare_error.status)
+        return text
+
+
+def gemini_client_from(context):
+    provider = next(
+        (p for p in context.application.bot_data.get("providers", []) if p.name == "gemini"),
+        None,
+    )
+    return provider.client if provider is not None else None
+
+
 async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_chat or not update.effective_user:
         return
     voice = update.message.voice or update.message.audio or update.message.video_note
     if not voice:
         return
-    account_id, _ = cloudflare_credentials()
-    if not account_id:
-        await update.message.reply_text(VOICE_NOT_CONFIGURED_TEXT)
-        return
+    if update.message.voice:
+        mime_type = "audio/ogg"
+    elif update.message.video_note:
+        mime_type = "video/mp4"
+    else:
+        mime_type = getattr(voice, "mime_type", None) or "audio/mpeg"
     if voice.file_size and voice.file_size > MAX_UPLOAD_BYTES:
         await update.message.reply_text(VOICE_TOO_LARGE_TEXT)
         return
@@ -2377,11 +2473,13 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
         if len(audio_bytes) > MAX_UPLOAD_BYTES:
             await update.message.reply_text(VOICE_TOO_LARGE_TEXT)
             return
-        text = await transcribe_audio_bytes(audio_bytes)
+        text = await transcribe_audio_bytes(
+            audio_bytes, mime_type, gemini_client=gemini_client_from(context)
+        )
     except TranscriptionError as error:
         logger.warning("Voice status=transcription_failed reason=%s", error.status)
         await update.message.reply_text(
-            CLOUDFLARE_QUOTA_TEXT if error.status == "quota" else VOICE_FAILED_TEXT
+            VOICE_QUOTA_TEXT if error.status == "quota" else VOICE_FAILED_TEXT
         )
         return
     except Exception:
@@ -2437,16 +2535,16 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         if mime_type.startswith("audio/") or filename.lower().endswith(audio_extensions):
             # An MP3 (or similar) sent as a file is a voice note in spirit:
             # transcribe it instead of asking for a PDF conversion.
-            account_id, _ = cloudflare_credentials()
-            if not account_id:
-                await update.message.reply_text(VOICE_NOT_CONFIGURED_TEXT)
-                return
             try:
-                text = await transcribe_audio_bytes(file_bytes)
+                text = await transcribe_audio_bytes(
+                    file_bytes,
+                    mime_type if mime_type.startswith("audio/") else "audio/mpeg",
+                    gemini_client=gemini_client_from(context),
+                )
             except TranscriptionError as error:
                 logger.warning("Voice status=document_transcription_failed reason=%s", error.status)
                 await update.message.reply_text(
-                    CLOUDFLARE_QUOTA_TEXT if error.status == "quota" else VOICE_FAILED_TEXT
+                    VOICE_QUOTA_TEXT if error.status == "quota" else VOICE_FAILED_TEXT
                 )
                 return
             heard = text if len(text) <= 300 else text[:300] + "…"
