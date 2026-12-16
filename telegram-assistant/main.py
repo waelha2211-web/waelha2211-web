@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from openai import AsyncOpenAI
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest as TelegramBadRequest
 from telegram.error import RetryAfter as TelegramRetryAfter
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
@@ -131,7 +131,22 @@ MAX_HISTORY_MESSAGES = max(20, HISTORY_MAX_MESSAGES, HISTORY_MAX_MESSAGES_GEMINI
 STORED_MEMORY_MAX_CHARS = 6000
 
 PROVIDER_COOLDOWN_SECONDS = positive_seconds("PROVIDER_COOLDOWN_SECONDS", 60)
-FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds("FIRST_TEXT_TIMEOUT_SECONDS", 8)
+# Render logs (2026-12-16) showed both real providers cut at ~10s before
+# their first token during a slow spell, so the default budget must absorb
+# temporary slowness; a healthy fast provider still answers in ~1-2s and the
+# animated placeholder covers the wait. NOTE: an explicit
+# FIRST_TEXT_TIMEOUT_SECONDS in the Render environment overrides this default.
+FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds("FIRST_TEXT_TIMEOUT_SECONDS", 20)
+# The last provider in line (and the all-failed retry) gets a longer first-text
+# budget: 8s can cut a heavy model before its first token, and with only two
+# real providers configured that read as "everyone is down".
+LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds(
+    "LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS", 30
+)
+# A timeout-triggered cooldown is short: slowness is usually transient.
+PROVIDER_TIMEOUT_COOLDOWN_SECONDS = positive_seconds(
+    "PROVIDER_TIMEOUT_COOLDOWN_SECONDS", 15
+)
 # Short everyday messages go to the fast provider first (Cloudflare by
 # default) instead of waiting on the heavier primary; longer or complex
 # messages and attachments keep the configured PROVIDER_ORDER. Set
@@ -166,6 +181,10 @@ IMAGE_USAGE_TEXT = "اكتب وصف الصورة بعد الأمر، مثال: /
 CLOUDFLARE_WHISPER_MODEL = os.getenv(
     "CLOUDFLARE_WHISPER_MODEL", "@cf/openai/whisper-large-v3-turbo"
 ).strip() or "@cf/openai/whisper-large-v3-turbo"
+# Pin the spoken language: without it Whisper auto-detects, and short Arabic
+# voice notes were misheard as other languages entirely. Set the variable to
+# an empty value to return to auto-detection.
+CLOUDFLARE_WHISPER_LANGUAGE = os.getenv("CLOUDFLARE_WHISPER_LANGUAGE", "ar").strip()
 VOICE_TRANSCRIPTION_TIMEOUT_SECONDS = positive_seconds(
     "VOICE_TRANSCRIPTION_TIMEOUT_SECONDS", 90
 )
@@ -175,11 +194,28 @@ VOICE_NOT_CONFIGURED_TEXT = (
 )
 VOICE_FAILED_TEXT = "ما قدرت اسمع الرسالة الصوتية منيح هالمرة. جرّب تعيدها أو اكتبها كتابة."
 VOICE_TOO_LARGE_TEXT = "الرسالة الصوتية كبيرة. ابعت تسجيلاً أقصر من 15 ميغابايت."
+# Cloudflare's free Workers AI quota is daily and shared by fast routing,
+# images and transcription; say so plainly instead of a generic retry hint.
+CLOUDFLARE_QUOTA_TEXT = (
+    "خلصت حصة Cloudflare المجانية لليوم (هي مشتركة بين الردود السريعة والصور وتفريغ الصوت) "
+    "وبتتجدد بكرا. المحادثة العادية لسا شغالة عبر المزوّدين التانيين."
+)
+
+
+def is_quota_response(response):
+    """True when a Cloudflare response says the daily free quota is spent."""
+    if getattr(response, "status_code", None) == 429:
+        return True
+    try:
+        body = (response.text or "").lower()
+    except Exception:
+        return False
+    return any(marker in body for marker in ("4006", "quota", "neuron", "daily limit", "free allocation"))
 # A provider that accepts the stream and then goes quiet must not hold the whole
 # reply budget. Every gap between fragments is capped by this value, including
 # the gap before the first one, and a longer gap ends that provider's stream.
 STREAM_STALL_TIMEOUT_SECONDS = positive_seconds("STREAM_STALL_TIMEOUT_SECONDS", 20)
-REPLY_TIMEOUT_SECONDS = 60
+REPLY_TIMEOUT_SECONDS = positive_seconds("REPLY_TIMEOUT_SECONDS", 90)
 # Memory extraction is a background call with its own budget and its own provider
 # preference, so a slow memory answer can never slow down or cool down a reply.
 MEMORY_EXTRACTION_TIMEOUT_SECONDS = positive_seconds("MEMORY_EXTRACTION_TIMEOUT_SECONDS", 20)
@@ -195,11 +231,11 @@ MEMORY_PROVIDER_ORDER = os.getenv("MEMORY_PROVIDER_ORDER", "").strip()
 PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
 DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq"
 RATE_LIMIT_ANSWER_TEXT = (
-    "وصلنا مؤقتاً لحدّ الطلبات المتاح في نماذج Gemini المجانية. "
+    "وصلنا مؤقتاً لحدّ الطلبات أو الحصة المجانية عند مزوّدي الذكاء الاصطناعي. "
     "جرّب بعد شوي؛ ما في داعي تعيد إرسال الملف إذا كنت أرسلته."
 )
 UNAVAILABLE_ANSWER_TEXT = (
-    "خدمة Gemini عليها ضغط حالياً، وحتى النموذج الاحتياطي لم يستجب. "
+    "مزوّدو الذكاء الاصطناعي عليهم ضغط حالياً ولم يستجب أيٌّ منهم. "
     "جرّب بعد دقيقة أو دقيقتين."
 )
 
@@ -306,12 +342,20 @@ class ReplyProvider:
         self.cool_status = None
 
     def record_failure(self, status):
-        if is_server_error(status):
+        if is_server_error(status) or status in ("timeout", "stalled"):
             self.server_failures += 1
         else:
             self.server_failures = 0
-        if status in (401, 402, 429, "timeout", "network", "stalled") or self.server_failures >= 2:
-            self.cool_until = time.monotonic() + PROVIDER_COOLDOWN_SECONDS
+        # A single first-text timeout must not bench a provider for a minute:
+        # with few providers configured, one slow start cascaded into every
+        # provider cooling at once. Two in a row still opens the breaker.
+        if status in (401, 402, 429, "network") or self.server_failures >= 2:
+            cooldown = (
+                PROVIDER_TIMEOUT_COOLDOWN_SECONDS
+                if status in ("timeout", "stalled")
+                else PROVIDER_COOLDOWN_SECONDS
+            )
+            self.cool_until = time.monotonic() + cooldown
             self.cool_status = status
             logger.warning("Provider %s cooling down: status=%s", self.name, status)
 
@@ -677,7 +721,7 @@ def provider_models(provider):
     return list(provider.models)
 
 
-def model_first_text_deadline(first_text_deadline, deadline, index):
+def model_first_text_deadline(first_text_deadline, deadline, index, first_text_timeout=None):
     """First-text deadline for one model attempt inside a provider.
 
     The first model always gets the full FIRST_TEXT_TIMEOUT_SECONDS, so no later
@@ -687,7 +731,7 @@ def model_first_text_deadline(first_text_deadline, deadline, index):
     """
     if index == 0:
         return first_text_deadline
-    return min(deadline, time.monotonic() + FIRST_TEXT_TIMEOUT_SECONDS)
+    return min(deadline, time.monotonic() + (first_text_timeout or FIRST_TEXT_TIMEOUT_SECONDS))
 
 
 def log_model_attempt(provider_name, model, status, started):
@@ -706,11 +750,13 @@ def log_model_stall(provider_name, model, silence_ms):
     )
 
 
-async def stream_reply(provider, messages, system_instruction, on_delta, *, deadline=None):
+async def stream_reply(provider, messages, system_instruction, on_delta, *, deadline=None, first_text_timeout=None):
     """Yield visible fragments only. The optional callback streams them to Telegram."""
     if deadline is None:
         deadline = time.monotonic() + REPLY_TIMEOUT_SECONDS
-    first_text_deadline = min(deadline, time.monotonic() + FIRST_TEXT_TIMEOUT_SECONDS)
+    first_text_deadline = min(
+        deadline, time.monotonic() + (first_text_timeout or FIRST_TEXT_TIMEOUT_SECONDS)
+    )
     models = provider_models(provider)
     statuses = []
     for index, model in enumerate(models):
@@ -720,7 +766,7 @@ async def stream_reply(provider, messages, system_instruction, on_delta, *, dead
             if provider.name == "gemini"
             else openai_fragments(provider, model, messages, system_instruction)
         )
-        first_deadline = model_first_text_deadline(first_text_deadline, deadline, index)
+        first_deadline = model_first_text_deadline(first_text_deadline, deadline, index, first_text_timeout)
         emitted = False
         prefix = ""
         try:
@@ -801,18 +847,19 @@ def log_prompt_size(provider_name, messages, system_instruction):
     )
 
 
-async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None):
+async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None, ignore_cooldown=False, first_text_timeout=None):
     """Try eligible providers in order. Never mix text from different providers."""
     statuses = []
     if deadline is None:
         deadline = time.monotonic() + (MEMORY_TOTAL_TIMEOUT_SECONDS if memory else REPLY_TIMEOUT_SECONDS)
-    for provider in providers:
+    providers = list(providers)
+    for position, provider in enumerate(providers):
         if messages[2] and provider.name != "gemini":
             continue  # Photos and PDF uploads remain Gemini-only.
         if provider.name == "gemini" and not (MEMORY_MODEL.strip() if memory else resolve_model_plan()):
             continue
         started = time.monotonic()
-        if provider.cool_until > started:
+        if provider.cool_until > started and not ignore_cooldown:
             statuses.append(provider.cool_status)
             continue
         if started >= deadline:
@@ -830,7 +877,13 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
                 if decode_memory_items(answer) is None:
                     raise ProviderFailure("invalid_memory_json")
             else:
-                stream = stream_reply(provider, messages, system_instruction, on_delta, deadline=deadline)
+                budget = first_text_timeout
+                if budget is None and position == len(providers) - 1:
+                    budget = LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS
+                stream = stream_reply(
+                    provider, messages, system_instruction, on_delta,
+                    deadline=deadline, first_text_timeout=budget,
+                )
                 async with aclosing(stream):
                     async for fragment in stream:
                         fragments.append(fragment)
@@ -1066,14 +1119,14 @@ async def discard_message(telegram_message):
 
 async def send_long_reply(message, answer):
     for chunk in split_message_text(answer):
-        await message.reply_text(chunk)
+        await update.message.reply_text(chunk)
 
 
 async def stream_reply_to_telegram(message, providers, messages, system_instruction, deadline=None):
     """Reuse the placeholder for the answer, including terminal provider errors."""
     if deadline is None:
         deadline = time.monotonic() + REPLY_TIMEOUT_SECONDS
-    placeholder = await message.reply_text(STREAMING_PLACEHOLDER_TEXT)
+    placeholder = await update.message.reply_text(STREAMING_PLACEHOLDER_TEXT)
     state = {"buffer": "", "shown": "", "last_edit": 0.0, "edit_uncertain": False}
     # The placeholder keeps moving until the first token lands, so a slow provider
     # reads as work in progress instead of a stuck message.
@@ -1130,7 +1183,24 @@ async def stream_reply_to_telegram(message, providers, messages, system_instruct
 
     save_answer = True
     try:
-        answer = await walk_providers(providers, messages, system_instruction, on_delta, deadline=deadline)
+        try:
+            answer = await walk_providers(providers, messages, system_instruction, on_delta, deadline=deadline)
+        except NoProvidersAvailable as first_error:
+            if first_error.status != 503 or state["buffer"]:
+                raise
+            # Every provider failed transiently (pressure/timeout) and the
+            # failures just cooled them down, so an immediate user retry
+            # would find them all cooling. One short retry that ignores the
+            # cooldown gives a slow provider a second chance; no text was
+            # shown yet, so nothing can be duplicated.
+            logger.warning("Reply status=all_providers_unavailable_retrying")
+            await asyncio.sleep(3)
+            answer = await walk_providers(
+                providers, messages, system_instruction, on_delta,
+                deadline=time.monotonic() + REPLY_TIMEOUT_SECONDS,
+                ignore_cooldown=True,
+                first_text_timeout=LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS,
+            )
     except NoProvidersAvailable as error:
         save_answer = False
         if error.status == 429:
@@ -1996,7 +2066,7 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
     wants_memory_extraction = False
     if explicit_fact:
         if looks_sensitive_memory(explicit_fact):
-            await message.reply_text("ما بحفظ المعلومات الحساسة أو الأسرار ضمن الذاكرة الشخصية.")
+            await update.message.reply_text("ما بحفظ المعلومات الحساسة أو الأسرار ضمن الذاكرة الشخصية.")
         else:
             add_user_memory(user_id, explicit_fact)
     elif not media_items:
@@ -2041,8 +2111,13 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
 # explicit verbs, so ordinary conversation that merely mentions a picture
 # ("شفت الصورة؟") never triggers generation by accident.
 IMAGE_REQUEST_PATTERN = re.compile(
-    r"^(?:صوّ?ر(?:\s+لي)?|ارسم(?:\s+لي)?|ولّ?د\s+صورة|اعمل\s+صورة|اصنع\s+صورة)"
-    r"\s*[:：\-]?\s*(.+)$",
+    r"^(?:"
+    r"صوّ?ر(?:لي|\s+لي)?|ارسم(?:لي|\s+لي)?"
+    r"|ولّ?د\s+صورة|اصنع\s+صورة"
+    r"|اعمل(?:ي|لي)?\s+صورة|عملّ?ي\s+صورة"
+    r"|بدّ?ي\s+صورة"
+    r"|ممكن\s+(?:تصوّ?ر(?:لي)?|ترسم(?:لي)?|تعمل(?:ي|لي)?\s+صورة)"
+    r")(?![\u0621-\u064A])\s*[:：\-]?\s*(.+?)\s*[؟?]?$",
     re.DOTALL,
 )
 
@@ -2058,6 +2133,10 @@ def parse_image_request(text):
 
 class ImageGenerationError(Exception):
     """Image generation failed; carries no provider details or secrets."""
+
+    def __init__(self, status="generation_failed"):
+        self.status = status
+        super().__init__(status)
 
 
 def cloudflare_credentials():
@@ -2135,6 +2214,8 @@ async def generate_image_bytes(prompt, client=None):
             headers={"Authorization": f"Bearer {token}"},
             json={"prompt": prompt, "steps": 4},
         )
+        if is_quota_response(response):
+            raise ImageGenerationError("quota")
         response.raise_for_status()
         content_type = response.headers.get("content-type", "")
         if content_type.startswith("image/"):
@@ -2162,13 +2243,13 @@ async def handle_image_request(update, context, description):
         return
     description = (description or "").strip()
     if not description:
-        await message.reply_text(IMAGE_USAGE_TEXT)
+        await update.message.reply_text(IMAGE_USAGE_TEXT)
         return
     account_id, _ = cloudflare_credentials()
     if not account_id:
-        await message.reply_text(IMAGE_NOT_CONFIGURED_TEXT)
+        await update.message.reply_text(IMAGE_NOT_CONFIGURED_TEXT)
         return
-    waiting = await message.reply_text(IMAGE_WAITING_TEXT)
+    waiting = await update.message.reply_text(IMAGE_WAITING_TEXT)
     try:
         await context.bot.send_chat_action(
             chat_id=update.effective_chat.id, action="upload_photo"
@@ -2179,9 +2260,12 @@ async def handle_image_request(update, context, description):
             photo=io.BytesIO(image_bytes), caption=f"🎨 {description}"[:1024]
         )
         logger.info("Image status=ok chars=%d", len(description))
+    except ImageGenerationError as error:
+        logger.warning("Image status=generation_failed reason=%s", error.status)
+        await update.message.reply_text(CLOUDFLARE_QUOTA_TEXT if error.status == "quota" else IMAGE_FAILED_TEXT)
     except Exception:
         logger.warning("Image status=generation_failed")
-        await message.reply_text(IMAGE_FAILED_TEXT)
+        await update.message.reply_text(IMAGE_FAILED_TEXT)
     finally:
         try:
             await waiting.delete()
@@ -2224,17 +2308,30 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
 class TranscriptionError(Exception):
     """Voice transcription failed; carries no provider details or secrets."""
 
+    def __init__(self, status="transcription_failed"):
+        self.status = status
+        super().__init__(status)
+
 
 async def transcribe_audio_bytes(audio_bytes, client=None):
     """Transcribe audio on Cloudflare Workers AI (Whisper) and return text.
 
     whisper-large-v3-turbo takes the audio base64-encoded in `audio` and
-    answers JSON with the transcript in result.text.
+    answers JSON with the transcript in result.text. `task` and `language`
+    are documented optional inputs; language defaults to Arabic here because
+    auto-detection misheard short Arabic notes as other languages.
     """
     account_id, token = cloudflare_credentials()
     if not account_id:
         raise TranscriptionError("not_configured")
     model = os.getenv("CLOUDFLARE_WHISPER_MODEL", "").strip() or CLOUDFLARE_WHISPER_MODEL
+    if "CLOUDFLARE_WHISPER_LANGUAGE" in os.environ:
+        language = os.getenv("CLOUDFLARE_WHISPER_LANGUAGE", "").strip()
+    else:
+        language = CLOUDFLARE_WHISPER_LANGUAGE
+    payload = {"audio": base64.b64encode(audio_bytes).decode("ascii"), "task": "transcribe"}
+    if language:
+        payload["language"] = language
     owns_client = client is None
     if owns_client:
         client = httpx.AsyncClient(timeout=VOICE_TRANSCRIPTION_TIMEOUT_SECONDS)
@@ -2242,8 +2339,10 @@ async def transcribe_audio_bytes(audio_bytes, client=None):
         response = await client.post(
             f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}",
             headers={"Authorization": f"Bearer {token}"},
-            json={"audio": base64.b64encode(audio_bytes).decode("ascii")},
+            json=payload,
         )
+        if is_quota_response(response):
+            raise TranscriptionError("quota")
         response.raise_for_status()
         text = (response.json()["result"]["text"] or "").strip()
         if not text:
@@ -2261,7 +2360,7 @@ async def transcribe_audio_bytes(audio_bytes, client=None):
 async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or not update.effective_chat or not update.effective_user:
         return
-    voice = update.message.voice or update.message.audio
+    voice = update.message.voice or update.message.audio or update.message.video_note
     if not voice:
         return
     account_id, _ = cloudflare_credentials()
@@ -2279,6 +2378,12 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
             await update.message.reply_text(VOICE_TOO_LARGE_TEXT)
             return
         text = await transcribe_audio_bytes(audio_bytes)
+    except TranscriptionError as error:
+        logger.warning("Voice status=transcription_failed reason=%s", error.status)
+        await update.message.reply_text(
+            CLOUDFLARE_QUOTA_TEXT if error.status == "quota" else VOICE_FAILED_TEXT
+        )
+        return
     except Exception:
         logger.warning("Voice status=transcription_failed")
         await update.message.reply_text(VOICE_FAILED_TEXT)
@@ -2328,13 +2433,33 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
             await update.message.reply_text("حجم الملف أكبر من الحد المسموح حالياً (15 ميغابايت).")
             return
         filename = document.file_name or "uploaded_file"
+        audio_extensions = (".mp3", ".ogg", ".oga", ".opus", ".m4a", ".wav", ".flac", ".aac")
+        if mime_type.startswith("audio/") or filename.lower().endswith(audio_extensions):
+            # An MP3 (or similar) sent as a file is a voice note in spirit:
+            # transcribe it instead of asking for a PDF conversion.
+            account_id, _ = cloudflare_credentials()
+            if not account_id:
+                await update.message.reply_text(VOICE_NOT_CONFIGURED_TEXT)
+                return
+            try:
+                text = await transcribe_audio_bytes(file_bytes)
+            except TranscriptionError as error:
+                logger.warning("Voice status=document_transcription_failed reason=%s", error.status)
+                await update.message.reply_text(
+                    CLOUDFLARE_QUOTA_TEXT if error.status == "quota" else VOICE_FAILED_TEXT
+                )
+                return
+            heard = text if len(text) <= 300 else text[:300] + "…"
+            await update.message.reply_text(f"🎙️ سمعتك: «{heard}»")
+            await process_text(update, context, text)
+            return
         prompt = update.message.caption or f"حلّل الملف المرفق باسم {filename}، ولخّص محتواه وأجب عن الأسئلة المهمة."
         if mime_type == "application/pdf" or filename.lower().endswith(".pdf"):
             provider = next((p for p in context.application.bot_data["providers"] if p.name == "gemini"), None)
             if provider is None:
                 raise NoProvidersAvailable("not_configured")
             if provider.cool_until > time.monotonic():
-                await message.reply_text(
+                await update.message.reply_text(
                     RATE_LIMIT_ANSWER_TEXT if provider.cool_status == 429 else UNAVAILABLE_ANSWER_TEXT
                 )
                 return
@@ -2355,7 +2480,7 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
                     logger.warning("Provider %s status=%s latency_ms=%d", provider.name, status, (time.monotonic() - started) * 1000)
                     combined = combined_provider_status([status])
                     if combined in (429, 503):
-                        await message.reply_text(RATE_LIMIT_ANSWER_TEXT if combined == 429 else UNAVAILABLE_ANSWER_TEXT)
+                        await update.message.reply_text(RATE_LIMIT_ANSWER_TEXT if combined == 429 else UNAVAILABLE_ANSWER_TEXT)
                         return
                     raise NoProvidersAvailable(combined) from None
             media = [{"type": "document", "uri": uploaded.uri, "mime_type": uploaded.mime_type or "application/pdf"}]
@@ -2377,6 +2502,64 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         logger.warning("Reply status=document_failed")
         await update.message.reply_text("ما قدرت أقرأ الملف حالياً. تأكد من نوعه وحجمه ثم جرّب مرة ثانية.")
 
+
+
+HELP_TEXT = (
+    "أنا مساعدك الذكي 🤖 هيك بتقدر تستعملني:\n\n"
+    "💬 محادثة: اكتب أي سؤال أو طلب وبجاوبك، وبتذكر سياق حديثنا.\n"
+    "🎨 صور: اكتب «صوّر غروب دمشق» أو «بدي صورة قمر» أو /image ووصف قصير.\n"
+    "🎙️ صوت: ابعت رسالة صوتية أو دائرية أو ملف MP3، بفرّغه وبجاوبك عليه.\n"
+    "🖼️ ابعت صورة مع سؤال وبحلّلها، وملفات PDF ونصية بلخّصها.\n\n"
+    "الأوامر:\n"
+    "/image وصف - توليد صورة\n"
+    "/memory - عرض ذاكرتك الشخصية\n"
+    "/forget_memory - مسح ذاكرتك الشخصية\n"
+    "/reset - مسح سياق المحادثة الحالية\n"
+    "/language - اختيار اللهجة أو الفصحى\n"
+    "/settings - عرض إعداداتك\n"
+    "/memory_pause - إيقاف التعلم التلقائي\n"
+    "/memory_resume - استئناف التعلم التلقائي\n"
+    "/forget_fact رقم - حذف معلومة محددة\n"
+    "/help - هالمساعدة"
+)
+
+BOT_COMMANDS = [
+    BotCommand("start", "بدء المحادثة"),
+    BotCommand("help", "المساعدة والقدرات"),
+    BotCommand("image", "توليد صورة من وصف قصير"),
+    BotCommand("memory", "عرض ذاكرتك الشخصية"),
+    BotCommand("forget_memory", "مسح ذاكرتك الشخصية"),
+    BotCommand("reset", "مسح سياق المحادثة"),
+    BotCommand("language", "اختيار اللهجة أو الفصحى"),
+    BotCommand("settings", "عرض إعداداتك"),
+    BotCommand("memory_pause", "إيقاف التعلم التلقائي"),
+    BotCommand("memory_resume", "استئناف التعلم التلقائي"),
+    BotCommand("forget_fact", "حذف معلومة محددة برقمها"),
+]
+
+
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message:
+        await update.message.reply_text(HELP_TEXT)
+
+
+async def setup_commands(app):
+    """Publish the Arabic command menu shown when the user types «/»."""
+    try:
+        await app.bot.set_my_commands(BOT_COMMANDS)
+    except Exception:
+        logger.warning("Telegram status=set_my_commands_failed")
+
+
+async def handle_error(update, context: ContextTypes.DEFAULT_TYPE):
+    """Last resort: never leave the user in silence on an unexpected error."""
+    logger.warning("Unhandled error: %s", type(context.error).__name__)
+    message = getattr(update, "effective_message", None)
+    if message is not None:
+        try:
+            await message.reply_text("صار خطأ غير متوقع عندي. جرّب مرة تانية بعد شوي.")
+        except Exception:
+            logger.warning("Telegram status=error_reply_failed")
 
 
 async def log_incoming_update(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2419,7 +2602,8 @@ async def diagnose_providers(app):
                            (time.monotonic() - started) * 1000, type(error).__name__)
 
 
-async def start_diagnostics(app):
+async def post_init(app):
+    await setup_commands(app)
     asyncio.create_task(diagnose_providers(app))
 
 
@@ -2443,11 +2627,12 @@ def main():
     if not any(provider.name != "gemini" or resolve_model_plan() for provider in providers):
         raise RuntimeError("Configure at least one reply provider in environment or .env.")
     init_database()
-    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_shutdown(close_providers).post_init(start_diagnostics).build()
+    app = Application.builder().token(TELEGRAM_BOT_TOKEN).post_shutdown(close_providers).post_init(post_init).build()
     app.bot_data["providers"] = providers
     # Group -1 logs every incoming Telegram update before normal handlers run.
     app.add_handler(TypeHandler(Update, log_incoming_update), group=-1)
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("image", image_command))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("memory", show_memory))
@@ -2459,9 +2644,10 @@ def main():
     app.add_handler(CommandHandler("forget_fact", forget_fact))
     app.add_handler(CallbackQueryHandler(handle_memory_consent, pattern=r"^memory_consent_(yes|no)$"))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
-    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice_message))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO | filters.VIDEO_NOTE, handle_voice_message))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
+    app.add_error_handler(handle_error)
 
     asyncio.set_event_loop(asyncio.new_event_loop())
 
