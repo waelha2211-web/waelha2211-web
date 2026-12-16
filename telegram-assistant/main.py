@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import logging
 import mimetypes
@@ -141,6 +142,39 @@ FAST_ROUTE_MAX_CHARS = (
     else positive_int("FAST_ROUTE_MAX_CHARS", 280)
 )
 FAST_ROUTE_HISTORY_MESSAGES = positive_int("FAST_ROUTE_HISTORY_MESSAGES", 4)
+# Image generation from a short Arabic request ("/image ..." or a message
+# starting with صوّر / ارسم / ولّد صورة) runs on the same Cloudflare Workers AI
+# account as the chat fallback, so no new credentials are needed. Each image
+# spends from the free daily Workers AI quota shared with fast routing.
+CLOUDFLARE_IMAGE_MODEL = os.getenv(
+    "CLOUDFLARE_IMAGE_MODEL", "@cf/black-forest-labs/flux-1-schnell"
+).strip() or "@cf/black-forest-labs/flux-1-schnell"
+IMAGE_PROMPT_EXPANSION_TIMEOUT_SECONDS = positive_seconds(
+    "IMAGE_PROMPT_EXPANSION_TIMEOUT_SECONDS", 6
+)
+IMAGE_GENERATION_TIMEOUT_SECONDS = positive_seconds("IMAGE_GENERATION_TIMEOUT_SECONDS", 60)
+IMAGE_WAITING_TEXT = "🎨 عم ولّد الصورة… لحظات"
+IMAGE_NOT_CONFIGURED_TEXT = (
+    "توليد الصور غير مفعّل عندي حالياً، لأنه يحتاج إعداد Cloudflare. "
+    "بقدر أكمل معك بالمحادثة العادية."
+)
+IMAGE_FAILED_TEXT = "ما قدرت ولّد الصورة هالمرة. جرّب وصفاً ثانياً أو أعد المحاولة بعد شوي."
+IMAGE_USAGE_TEXT = "اكتب وصف الصورة بعد الأمر، مثال: /image غروب فوق دمشق القديمة"
+# Voice notes are transcribed on the same Cloudflare account (Whisper), then
+# treated exactly like a typed message: fast routing, memory and even image
+# keywords all apply, so "صوّر غروب دمشق" spoken aloud generates a picture.
+CLOUDFLARE_WHISPER_MODEL = os.getenv(
+    "CLOUDFLARE_WHISPER_MODEL", "@cf/openai/whisper-large-v3-turbo"
+).strip() or "@cf/openai/whisper-large-v3-turbo"
+VOICE_TRANSCRIPTION_TIMEOUT_SECONDS = positive_seconds(
+    "VOICE_TRANSCRIPTION_TIMEOUT_SECONDS", 90
+)
+VOICE_NOT_CONFIGURED_TEXT = (
+    "تفريغ الصوت غير مفعّل عندي حالياً، لأنه يحتاج إعداد Cloudflare. "
+    "اكتبلي رسالتك كتابة وبجاوبك فوراً."
+)
+VOICE_FAILED_TEXT = "ما قدرت اسمع الرسالة الصوتية منيح هالمرة. جرّب تعيدها أو اكتبها كتابة."
+VOICE_TOO_LARGE_TEXT = "الرسالة الصوتية كبيرة. ابعت تسجيلاً أقصر من 15 ميغابايت."
 # A provider that accepts the stream and then goes quiet must not hold the whole
 # reply budget. Every gap between fragments is capped by this value, including
 # the gap before the first one, and a longer gap ends that provider's stream.
@@ -1801,6 +1835,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/reset - مسح سياق المحادثة الحالية\n"
             "/language - اختيار اللهجة أو الفصحى\n"
             "/settings - عرض إعداداتك\n"
+            "/image وصف - توليد صورة (أو ابدأ رسالتك بـ: صوّر / ارسم / ولّد صورة)\n"
+            "وفيك تبعت رسالة صوتية، بسمعها وبجاوبك عليها 🎙️\n"
             "/memory_pause - إيقاف التعلم التلقائي\n"
             "/memory_resume - استئناف التعلم التلقائي\n"
             "/forget_fact رقم - حذف معلومة محددة"
@@ -2001,11 +2037,169 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
         else:
             schedule_memory_extraction(providers, user_id, prompt)
 
-async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or not update.message.text or not update.effective_chat or not update.effective_user:
+# A message is an image request only when it *starts* with one of these
+# explicit verbs, so ordinary conversation that merely mentions a picture
+# ("شفت الصورة؟") never triggers generation by accident.
+IMAGE_REQUEST_PATTERN = re.compile(
+    r"^(?:صوّ?ر(?:\s+لي)?|ارسم(?:\s+لي)?|ولّ?د\s+صورة|اعمل\s+صورة|اصنع\s+صورة)"
+    r"\s*[:：\-]?\s*(.+)$",
+    re.DOTALL,
+)
+
+
+def parse_image_request(text):
+    """Return the picture description if `text` is an image request, else None."""
+    match = IMAGE_REQUEST_PATTERN.match((text or "").strip())
+    if not match:
+        return None
+    description = match.group(1).strip()
+    return description or None
+
+
+class ImageGenerationError(Exception):
+    """Image generation failed; carries no provider details or secrets."""
+
+
+def cloudflare_credentials():
+    """(account_id, token) from the environment, or (None, None) if unset."""
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
+    if not re.fullmatch(r"[a-fA-F0-9]{32}", account_id) or not token:
+        return None, None
+    return account_id, token
+
+
+async def expand_image_prompt(description, client=None):
+    """Turn a short Arabic description into a detailed English image prompt.
+
+    Uses the fast Cloudflare chat model with a short timeout. Any failure
+    returns the original description unchanged so generation never blocks
+    on the expansion step.
+    """
+    account_id, token = cloudflare_credentials()
+    if not account_id:
+        return description
+    model = os.getenv("CLOUDFLARE_MODEL", "").strip() or "@cf/qwen/qwen3.8-27b"
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Rewrite the user's short picture description as one detailed "
+                    "English text-to-image prompt. Add lighting, style, composition "
+                    "and atmosphere. Reply with the prompt only, no quotes, no preamble."
+                ),
+            },
+            {"role": "user", "content": description},
+        ],
+        "max_tokens": 220,
+    }
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=IMAGE_PROMPT_EXPANSION_TIMEOUT_SECONDS)
+    try:
+        response = await client.post(
+            f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1/chat/completions",
+            headers={"Authorization": f"Bearer {token}"},
+            json=payload,
+        )
+        response.raise_for_status()
+        expanded = response.json()["choices"][0]["message"]["content"].strip()
+        return expanded[:1500] if expanded else description
+    except Exception:
+        logger.warning("Image status=prompt_expansion_failed")
+        return description
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+async def generate_image_bytes(prompt, client=None):
+    """Generate one image on Cloudflare Workers AI and return its bytes.
+
+    flux-1-schnell answers JSON with the picture base64-encoded in
+    result.image; some image models answer raw image bytes instead, so both
+    shapes are accepted. Raises ImageGenerationError on any failure.
+    """
+    account_id, token = cloudflare_credentials()
+    if not account_id:
+        raise ImageGenerationError("not_configured")
+    model = os.getenv("CLOUDFLARE_IMAGE_MODEL", "").strip() or CLOUDFLARE_IMAGE_MODEL
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=IMAGE_GENERATION_TIMEOUT_SECONDS)
+    try:
+        response = await client.post(
+            f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"prompt": prompt, "steps": 4},
+        )
+        response.raise_for_status()
+        content_type = response.headers.get("content-type", "")
+        if content_type.startswith("image/"):
+            if not response.content:
+                raise ImageGenerationError("empty_image")
+            return response.content
+        encoded = response.json()["result"]["image"]
+        image_bytes = base64.b64decode(encoded, validate=True)
+        if not image_bytes:
+            raise ImageGenerationError("empty_image")
+        return image_bytes
+    except ImageGenerationError:
+        raise
+    except Exception as error:
+        raise ImageGenerationError("generation_failed") from error
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+async def handle_image_request(update, context, description):
+    """Generate and send one picture; never touches chat history or memory."""
+    message = update.message
+    if not message or not update.effective_chat:
         return
-    text = update.message.text.strip()
-    if not text:
+    description = (description or "").strip()
+    if not description:
+        await message.reply_text(IMAGE_USAGE_TEXT)
+        return
+    account_id, _ = cloudflare_credentials()
+    if not account_id:
+        await message.reply_text(IMAGE_NOT_CONFIGURED_TEXT)
+        return
+    waiting = await message.reply_text(IMAGE_WAITING_TEXT)
+    try:
+        await context.bot.send_chat_action(
+            chat_id=update.effective_chat.id, action="upload_photo"
+        )
+        prompt = await expand_image_prompt(description)
+        image_bytes = await generate_image_bytes(prompt)
+        await message.reply_photo(
+            photo=io.BytesIO(image_bytes), caption=f"🎨 {description}"[:1024]
+        )
+        logger.info("Image status=ok chars=%d", len(description))
+    except Exception:
+        logger.warning("Image status=generation_failed")
+        await message.reply_text(IMAGE_FAILED_TEXT)
+    finally:
+        try:
+            await waiting.delete()
+        except Exception:
+            pass
+
+
+async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    await handle_image_request(update, context, " ".join(context.args or []))
+
+
+async def process_text(update, context, text):
+    """One user text, typed or transcribed, through the normal reply path."""
+    description = parse_image_request(text)
+    if description is not None:
+        await handle_image_request(update, context, description)
         return
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
     try:
@@ -2016,6 +2210,83 @@ async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE
             "صار خطأ أثناء التواصل مع Gemini أو قاعدة البيانات. "
             "تأكد من إعدادات الخدمة وحاول مرة تانية."
         )
+
+
+async def handle_text_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.message.text or not update.effective_chat or not update.effective_user:
+        return
+    text = update.message.text.strip()
+    if not text:
+        return
+    await process_text(update, context, text)
+
+
+class TranscriptionError(Exception):
+    """Voice transcription failed; carries no provider details or secrets."""
+
+
+async def transcribe_audio_bytes(audio_bytes, client=None):
+    """Transcribe audio on Cloudflare Workers AI (Whisper) and return text.
+
+    whisper-large-v3-turbo takes the audio base64-encoded in `audio` and
+    answers JSON with the transcript in result.text.
+    """
+    account_id, token = cloudflare_credentials()
+    if not account_id:
+        raise TranscriptionError("not_configured")
+    model = os.getenv("CLOUDFLARE_WHISPER_MODEL", "").strip() or CLOUDFLARE_WHISPER_MODEL
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=VOICE_TRANSCRIPTION_TIMEOUT_SECONDS)
+    try:
+        response = await client.post(
+            f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}",
+            headers={"Authorization": f"Bearer {token}"},
+            json={"audio": base64.b64encode(audio_bytes).decode("ascii")},
+        )
+        response.raise_for_status()
+        text = (response.json()["result"]["text"] or "").strip()
+        if not text:
+            raise TranscriptionError("empty_transcript")
+        return text
+    except TranscriptionError:
+        raise
+    except Exception as error:
+        raise TranscriptionError("transcription_failed") from error
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message or not update.effective_chat or not update.effective_user:
+        return
+    voice = update.message.voice or update.message.audio
+    if not voice:
+        return
+    account_id, _ = cloudflare_credentials()
+    if not account_id:
+        await update.message.reply_text(VOICE_NOT_CONFIGURED_TEXT)
+        return
+    if voice.file_size and voice.file_size > MAX_UPLOAD_BYTES:
+        await update.message.reply_text(VOICE_TOO_LARGE_TEXT)
+        return
+    try:
+        await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+        telegram_file = await context.bot.get_file(voice.file_id)
+        audio_bytes = bytes(await telegram_file.download_as_bytearray())
+        if len(audio_bytes) > MAX_UPLOAD_BYTES:
+            await update.message.reply_text(VOICE_TOO_LARGE_TEXT)
+            return
+        text = await transcribe_audio_bytes(audio_bytes)
+    except Exception:
+        logger.warning("Voice status=transcription_failed")
+        await update.message.reply_text(VOICE_FAILED_TEXT)
+        return
+    logger.info("Voice status=ok chars=%d", len(text))
+    heard = text if len(text) <= 300 else text[:300] + "…"
+    await update.message.reply_text(f"🎙️ سمعتك: «{heard}»")
+    await process_text(update, context, text)
 
 
 async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2177,6 +2448,7 @@ def main():
     # Group -1 logs every incoming Telegram update before normal handlers run.
     app.add_handler(TypeHandler(Update, log_incoming_update), group=-1)
     app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("image", image_command))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("memory", show_memory))
     app.add_handler(CommandHandler("forget_memory", forget_memory))
@@ -2187,6 +2459,7 @@ def main():
     app.add_handler(CommandHandler("forget_fact", forget_fact))
     app.add_handler(CallbackQueryHandler(handle_memory_consent, pattern=r"^memory_consent_(yes|no)$"))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo_message))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, handle_voice_message))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document_message))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_message))
 
