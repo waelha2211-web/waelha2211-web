@@ -10,6 +10,7 @@ import re
 import tempfile
 import time
 from contextlib import aclosing
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
@@ -115,6 +116,21 @@ def positive_int(name, default):
     except ValueError:
         logger.warning("Invalid %s; using the default", name)
         return default
+
+
+def non_negative_number(name, default):
+    """A float setting where 0 is a meaningful value (usually: disabled)."""
+    value = os.getenv(name, "").strip()
+    if not value:
+        return float(default)
+    try:
+        number = float(value)
+        if not 0 <= number < float("inf"):
+            raise ValueError
+        return number
+    except ValueError:
+        logger.warning("Invalid %s; using the default", name)
+        return float(default)
 
 
 # Budgets for one prompt. The database keeps the whole history and the whole
@@ -256,6 +272,41 @@ CLOUDFLARE_QUOTA_TEXT = (
     "خلصت حصة Cloudflare المجانية لليوم (هي مشتركة بين الردود السريعة والصور وتفريغ الصوت) "
     "وبتتجدد بكرا. المحادثة العادية لسا شغالة عبر المزوّدين التانيين."
 )
+# Quota guard (2026-12-16): the free Workers AI allocation is 10,000 neurons
+# per UTC day for the whole account, and a fast Qwen reply costs roughly as
+# much as one FLUX image (~170 neurons), while a voice note costs almost
+# nothing (~47 neurons per minute). Left unguarded, short replies can spend
+# the whole day and voice/image then stop. The bot therefore estimates its
+# own daily neuron use (text / image / voice), persists it in Neon, and once
+# text passes its budget -- or the total would eat into the media reserve --
+# short messages go back to the normal provider order (Gemini first) for the
+# rest of the UTC day. Voice and image are never blocked by the guard; they
+# are what it protects. Cloudflare also stays in the fallback order, so a
+# Gemini failure still lands there. Set CLOUDFLARE_TEXT_NEURON_BUDGET=0 to
+# disable the guard entirely. The estimate only covers this bot: anything
+# else on the same Cloudflare account (e.g. the family-expenses bot) spends
+# from the same allocation unseen, which is part of what the reserve is for.
+CLOUDFLARE_DAILY_NEURONS = non_negative_number("CLOUDFLARE_DAILY_NEURONS", 10000)
+CLOUDFLARE_TEXT_NEURON_BUDGET = non_negative_number("CLOUDFLARE_TEXT_NEURON_BUDGET", 7000)
+CLOUDFLARE_MEDIA_RESERVE_NEURONS = non_negative_number("CLOUDFLARE_MEDIA_RESERVE_NEURONS", 2000)
+# Per-call estimates at the default models (Cloudflare pricing, 2026-12-16):
+# flux-1-schnell 1024x1024 in 4 steps, whisper-large-v3-turbo per minute,
+# qwen3.8-27b $0.45/M input and $3.20/M output tokens at $0.000011/neuron.
+# Override the text rates if CLOUDFLARE_MODEL points at a different model.
+CLOUDFLARE_IMAGE_NEURONS = non_negative_number("CLOUDFLARE_IMAGE_NEURONS", 173)
+CLOUDFLARE_VOICE_NEURONS_PER_MINUTE = non_negative_number(
+    "CLOUDFLARE_VOICE_NEURONS_PER_MINUTE", 46.6
+)
+CLOUDFLARE_TEXT_INPUT_NEURONS_PER_1K_TOKENS = non_negative_number(
+    "CLOUDFLARE_TEXT_INPUT_NEURONS_PER_1K_TOKENS", 41
+)
+CLOUDFLARE_TEXT_OUTPUT_NEURONS_PER_1K_TOKENS = non_negative_number(
+    "CLOUDFLARE_TEXT_OUTPUT_NEURONS_PER_1K_TOKENS", 291
+)
+# Streaming replies carry no usage counts, so tokens are estimated from
+# characters. Arabic tokenizes at roughly 2-3 chars/token on Qwen; 2.0
+# deliberately overestimates a little, erring toward protecting the quota.
+CLOUDFLARE_CHARS_PER_TOKEN = 2.0
 
 
 def is_quota_response(response):
@@ -636,20 +687,31 @@ def is_fast_route_message(prompt, media_items=None):
     return not any(marker in lowered for marker in HEAVY_MESSAGE_MARKERS)
 
 
-def routed_providers(providers, prompt, media_items=None):
+def routed_providers(providers, prompt, media_items=None, allow_fast_route=True):
     """Provider order for one message.
 
     Short everyday messages try the fast provider first and then fall back
     through the rest of the configured order unchanged, so a fast-provider
     failure still lands on Gemini. Everything else keeps the configured
-    order exactly as before.
+    order exactly as before. When the quota guard has spent the fast
+    provider's text budget (allow_fast_route=False), a short message keeps
+    the normal order instead, with the fast provider demoted behind the
+    first provider if it was configured first -- it stays available as a
+    fallback, it just stops going first.
     """
     providers = list(providers)
     if not is_fast_route_message(prompt, media_items):
         return providers, False
     fast = next((p for p in providers if p.name == FAST_ROUTE_PROVIDER), None)
-    if fast is None or providers[0] is fast:
-        return providers, fast is not None
+    if fast is None:
+        return providers, False
+    if not allow_fast_route:
+        if providers[0] is fast and len(providers) > 1:
+            rest = [p for p in providers if p is not fast]
+            return [rest[0], fast] + rest[1:], False
+        return providers, False
+    if providers[0] is fast:
+        return providers, True
     return [fast] + [p for p in providers if p is not fast], True
 
 
@@ -859,6 +921,14 @@ async def stream_reply(provider, messages, system_instruction, on_delta, *, dead
             else:
                 status = provider_error_status(error)
                 log_model_attempt(provider.name, model, status, started)
+                if (
+                    provider.name == "cloudflare"
+                    and status == 429
+                    and error_mentions_cloudflare_quota(error)
+                ):
+                    # Mark it here: the ProviderFailure raised below keeps
+                    # only the status, so the quota wording is lost by then.
+                    mark_cloudflare_quota_exhausted("text")
             if status == "refusal":
                 raise ProviderRefusal from None
             if emitted or status in (401, 402, "network"):
@@ -953,6 +1023,15 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
         except Exception as error:
             status = provider_error_status(error)
             latency_ms = (time.monotonic() - started) * 1000
+            if (
+                provider.name == "cloudflare"
+                and status == 429
+                and error_mentions_cloudflare_quota(error)
+            ):
+                # The daily allocation is really spent (part of it elsewhere
+                # on the account); demote text for the rest of the UTC day
+                # instead of retrying the fast route into the same wall.
+                mark_cloudflare_quota_exhausted("memory" if memory else "text")
             if memory:
                 # Memory extraction runs in the background: log it once and leave
                 # the shared reply breaker untouched, so a memory timeout can
@@ -962,6 +1041,8 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
                 provider.record_failure(status)
                 logger.warning("Provider %s status=%s latency_ms=%d", provider.name, status, latency_ms)
             if fragments or status == "refusal":
+                if fragments and provider.name == "cloudflare":
+                    record_cloudflare_text_use(messages, system_instruction, "".join(fragments))
                 return "".join(fragments)
             statuses.append(status)
         else:
@@ -971,6 +1052,8 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
             else:
                 provider.record_success(started)
                 logger.info("Provider %s status=ok latency_ms=%d", provider.name, latency_ms)
+            if provider.name == "cloudflare":
+                record_cloudflare_text_use(messages, system_instruction, answer)
             return answer
     raise NoProvidersAvailable(combined_provider_status(statuses))
 
@@ -996,6 +1079,10 @@ def first_memory_provider(providers):
         if provider.name == "gemini" and not MEMORY_MODEL.strip():
             continue
         if provider.cool_until > started:
+            continue
+        if provider.name == "cloudflare" and cloudflare_text_budget_exceeded()[0]:
+            # Background learning is optional; voice and image are not.
+            logger.info("Memory extraction skipped reason=cloudflare_text_budget")
             continue
         return provider
     return None
@@ -1368,8 +1455,214 @@ def init_database():
             updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
             UNIQUE (telegram_user_id, category, memory_key)
         )""")
-        db.execute("""CREATE INDEX IF NOT EXISTS idx_user_memory_items_owner
-            ON user_memory_items(telegram_user_id, updated_at DESC)""")
+        db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_memory_items_owner"
+            " ON user_memory_items(telegram_user_id, updated_at DESC)"
+        )
+        # Estimated Cloudflare neuron use per UTC day, for the quota guard.
+        db.execute("""CREATE TABLE IF NOT EXISTS cloudflare_quota_usage (
+            day DATE PRIMARY KEY,
+            text_neurons DOUBLE PRECISION NOT NULL DEFAULT 0,
+            image_neurons DOUBLE PRECISION NOT NULL DEFAULT 0,
+            voice_neurons DOUBLE PRECISION NOT NULL DEFAULT 0,
+            other_neurons DOUBLE PRECISION NOT NULL DEFAULT 0,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""")
+
+
+# --- Cloudflare quota guard -------------------------------------------------
+# In-memory counters are authoritative for this process (Render runs a single
+# instance); Neon only carries them across restarts within the same UTC day.
+# Every step is best-effort: a database failure logs once, counting continues
+# in memory, and routing falls back to the pre-guard behaviour rather than
+# ever breaking a reply.
+_cloudflare_usage = {
+    "day": None, "text": 0.0, "image": 0.0, "voice": 0.0, "other": 0.0,
+    "db_failed": False,
+}
+
+
+def _cloudflare_usage_total():
+    return sum(_cloudflare_usage[key] for key in ("text", "image", "voice", "other"))
+
+
+def _ensure_cloudflare_usage_day(now=None):
+    """Reset the counters at the UTC day boundary; load today's row once."""
+    today = (now or datetime.now(timezone.utc)).date()
+    if _cloudflare_usage["day"] == today:
+        return
+    _cloudflare_usage.update(
+        day=today, text=0.0, image=0.0, voice=0.0, other=0.0, db_failed=False
+    )
+    try:
+        with get_db_connection() as db:
+            row = db.execute(
+                "SELECT text_neurons, image_neurons, voice_neurons, other_neurons"
+                " FROM cloudflare_quota_usage WHERE day = %s",
+                (today,),
+            ).fetchone()
+        if row:
+            (_cloudflare_usage["text"], _cloudflare_usage["image"],
+             _cloudflare_usage["voice"], _cloudflare_usage["other"]) = (
+                float(value or 0) for value in row
+            )
+    except Exception:
+        _cloudflare_usage["db_failed"] = True
+        logger.warning("Cloudflare quota status=counter_load_failed; counting in memory only")
+
+
+def _persist_cloudflare_usage():
+    if _cloudflare_usage["db_failed"]:
+        return
+    try:
+        with get_db_connection() as db:
+            db.execute(
+                """INSERT INTO cloudflare_quota_usage
+                   (day, text_neurons, image_neurons, voice_neurons, other_neurons)
+                   VALUES (%s, %s, %s, %s, %s)
+                   ON CONFLICT (day) DO UPDATE SET
+                       text_neurons = EXCLUDED.text_neurons,
+                       image_neurons = EXCLUDED.image_neurons,
+                       voice_neurons = EXCLUDED.voice_neurons,
+                       other_neurons = EXCLUDED.other_neurons,
+                       updated_at = CURRENT_TIMESTAMP""",
+                (_cloudflare_usage["day"], _cloudflare_usage["text"],
+                 _cloudflare_usage["image"], _cloudflare_usage["voice"],
+                 _cloudflare_usage["other"]),
+            )
+    except Exception:
+        _cloudflare_usage["db_failed"] = True
+        logger.warning("Cloudflare quota status=counter_save_failed; counting in memory only")
+
+
+def record_cloudflare_usage(category, neurons, now=None):
+    """Add an estimated neuron cost; never raises, never blocks the caller."""
+    try:
+        if neurons <= 0:
+            return
+        _ensure_cloudflare_usage_day(now)
+        _cloudflare_usage[category] += float(neurons)
+        logger.info(
+            "Cloudflare quota estimate category=%s neurons=%.0f text=%.0f"
+            " image=%.0f voice=%.0f other=%.0f total=%.0f/%.0f",
+            category, neurons, _cloudflare_usage["text"],
+            _cloudflare_usage["image"], _cloudflare_usage["voice"],
+            _cloudflare_usage["other"], _cloudflare_usage_total(),
+            CLOUDFLARE_DAILY_NEURONS,
+        )
+        _persist_cloudflare_usage()
+    except Exception:
+        logger.warning("Cloudflare quota status=record_failed")
+
+
+def mark_cloudflare_quota_exhausted(source, now=None):
+    """Cloudflare itself said the daily allocation is spent.
+
+    The estimate only sees this bot, so a real quota answer means the true
+    total is the daily cap (the rest was spent elsewhere on the account).
+    Recording that keeps text demoted for the rest of the UTC day instead
+    of retrying the fast route into a wall. Voice/image are still attempted.
+    """
+    try:
+        if CLOUDFLARE_DAILY_NEURONS <= 0:
+            return
+        _ensure_cloudflare_usage_day(now)
+        deficit = CLOUDFLARE_DAILY_NEURONS - _cloudflare_usage_total()
+        if deficit > 0:
+            _cloudflare_usage["other"] += deficit
+            logger.warning(
+                "Cloudflare quota status=exhausted source=%s total=%.0f/%.0f",
+                source, _cloudflare_usage_total(), CLOUDFLARE_DAILY_NEURONS,
+            )
+            _persist_cloudflare_usage()
+    except Exception:
+        logger.warning("Cloudflare quota status=record_failed")
+
+
+def cloudflare_text_budget_exceeded(now=None):
+    """(exceeded, reason): may short replies still go to Cloudflare first?"""
+    try:
+        if CLOUDFLARE_DAILY_NEURONS <= 0 or CLOUDFLARE_TEXT_NEURON_BUDGET <= 0:
+            return False, ""
+        _ensure_cloudflare_usage_day(now)
+        if _cloudflare_usage["text"] >= CLOUDFLARE_TEXT_NEURON_BUDGET:
+            return True, "text_budget"
+        if _cloudflare_usage_total() >= (
+            CLOUDFLARE_DAILY_NEURONS - CLOUDFLARE_MEDIA_RESERVE_NEURONS
+        ):
+            return True, "media_reserve"
+        return False, ""
+    except Exception:
+        logger.warning("Cloudflare quota status=check_failed; keeping fast route")
+        return False, ""
+
+
+def demote_cloudflare_provider(providers):
+    """Move Cloudflare behind the first other provider, keeping it as fallback.
+
+    The guard must also cover long messages when Cloudflare is configured
+    first in PROVIDER_ORDER, not only fast-routed short ones; otherwise a
+    few long replies can spend the media reserve the guard exists to keep.
+    """
+    providers = list(providers)
+    if len(providers) < 2 or providers[0].name != "cloudflare":
+        return providers
+    rest = providers[1:]
+    return [rest[0], providers[0]] + rest[1:]
+
+
+def error_mentions_cloudflare_quota(error):
+    """True when a provider error says the daily free allocation is spent,
+    as opposed to a plain rate limit. Only the message text is inspected;
+    it is never logged."""
+    text = str(error).lower()
+    return any(
+        marker in text
+        for marker in ("4006", "neuron", "daily limit", "free allocation", "quota")
+    )
+
+
+def cloudflare_media_headroom_low(now=None):
+    """True when so little estimated quota remains that optional chat calls
+    (image-prompt expansion) should yield to the image/voice call itself."""
+    try:
+        if CLOUDFLARE_DAILY_NEURONS <= 0:
+            return False
+        _ensure_cloudflare_usage_day(now)
+        return _cloudflare_usage_total() + CLOUDFLARE_IMAGE_NEURONS + 100 >= CLOUDFLARE_DAILY_NEURONS
+    except Exception:
+        return False
+
+
+def estimate_cloudflare_text_neurons(input_chars, output_chars, usage=None):
+    """Estimated neurons for one chat call, from real usage when present."""
+    input_tokens = output_tokens = None
+    if isinstance(usage, dict):
+        input_tokens = usage.get("prompt_tokens")
+        output_tokens = usage.get("completion_tokens")
+    if not isinstance(input_tokens, (int, float)):
+        input_tokens = max(input_chars, 0) / CLOUDFLARE_CHARS_PER_TOKEN
+    if not isinstance(output_tokens, (int, float)):
+        output_tokens = max(output_chars, 0) / CLOUDFLARE_CHARS_PER_TOKEN
+    return (
+        input_tokens / 1000 * CLOUDFLARE_TEXT_INPUT_NEURONS_PER_1K_TOKENS
+        + output_tokens / 1000 * CLOUDFLARE_TEXT_OUTPUT_NEURONS_PER_1K_TOKENS
+    )
+
+
+def record_cloudflare_text_use(messages, system_instruction, answer):
+    """Count one answered Cloudflare chat call (reply or memory extraction)."""
+    try:
+        history, prompt, _ = budgeted_messages("cloudflare", messages)
+        input_chars = (
+            len(instruction_for("cloudflare", system_instruction))
+            + history_chars(history) + len(prompt or "")
+        )
+        record_cloudflare_usage(
+            "text", estimate_cloudflare_text_neurons(input_chars, len(answer or ""))
+        )
+    except Exception:
+        logger.warning("Cloudflare quota status=record_failed")
 
 
 def save_message(chat_id, role, content):
@@ -2143,7 +2436,25 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
     save_conversation_message(chat_id, user_id, "user", prompt)
     save_message(chat_id, "user", prompt)
     providers = context.application.bot_data["providers"]
-    reply_providers, fast_routed = routed_providers(providers, prompt, media_items)
+    allow_fast_route = True
+    reply_order = providers
+    if not media_items and any(p.name == "cloudflare" for p in providers):
+        exceeded, reason = cloudflare_text_budget_exceeded()
+        if exceeded:
+            # Short messages stop fast-routing to Cloudflare, and when it is
+            # configured first it is demoted for long messages too; either
+            # way it stays available as a fallback if Gemini fails.
+            allow_fast_route = FAST_ROUTE_PROVIDER != "cloudflare"
+            reply_order = demote_cloudflare_provider(providers)
+            logger.info(
+                "Route cloudflare demoted reason=%s text_neurons=%.0f"
+                " total_neurons=%.0f daily_neurons=%.0f",
+                reason, _cloudflare_usage["text"], _cloudflare_usage_total(),
+                CLOUDFLARE_DAILY_NEURONS,
+            )
+    reply_providers, fast_routed = routed_providers(
+        reply_order, prompt, media_items, allow_fast_route=allow_fast_route
+    )
     if fast_routed:
         # A short everyday message needs only the newest turns; a leaner
         # prompt is the other half of a fast first token. The full history
@@ -2220,6 +2531,11 @@ async def expand_image_prompt(description, client=None):
     account_id, token = cloudflare_credentials()
     if not account_id:
         return description
+    # Expansion is a chat call on the same quota; when the estimate says
+    # little is left, save it for the image itself and use the description.
+    if cloudflare_media_headroom_low():
+        logger.info("Image status=prompt_expansion_skipped reason=quota_guard")
+        return description
     model = os.getenv("CLOUDFLARE_MODEL", "").strip() or "@cf/qwen/qwen3.8-27b"
     payload = {
         "model": model,
@@ -2245,8 +2561,20 @@ async def expand_image_prompt(description, client=None):
             headers={"Authorization": f"Bearer {token}"},
             json=payload,
         )
+        if is_quota_response(response):
+            mark_cloudflare_quota_exhausted("image_prompt_expansion")
+            return description
         response.raise_for_status()
-        expanded = response.json()["choices"][0]["message"]["content"].strip()
+        data = response.json()
+        expanded = data["choices"][0]["message"]["content"].strip()
+        if expanded:
+            input_chars = sum(len(item["content"]) for item in payload["messages"])
+            record_cloudflare_usage(
+                "image",
+                estimate_cloudflare_text_neurons(
+                    input_chars, len(expanded), usage=data.get("usage")
+                ),
+            )
         return expanded[:1500] if expanded else description
     except Exception:
         logger.warning("Image status=prompt_expansion_failed")
@@ -2277,17 +2605,20 @@ async def generate_image_bytes(prompt, client=None):
             json={"prompt": prompt, "steps": 4},
         )
         if is_quota_response(response):
+            mark_cloudflare_quota_exhausted("image")
             raise ImageGenerationError("quota")
         response.raise_for_status()
         content_type = response.headers.get("content-type", "")
         if content_type.startswith("image/"):
             if not response.content:
                 raise ImageGenerationError("empty_image")
+            record_cloudflare_usage("image", CLOUDFLARE_IMAGE_NEURONS)
             return response.content
         encoded = response.json()["result"]["image"]
         image_bytes = base64.b64decode(encoded, validate=True)
         if not image_bytes:
             raise ImageGenerationError("empty_image")
+        record_cloudflare_usage("image", CLOUDFLARE_IMAGE_NEURONS)
         return image_bytes
     except ImageGenerationError:
         raise
@@ -2375,7 +2706,7 @@ class TranscriptionError(Exception):
         super().__init__(status)
 
 
-async def transcribe_audio_cloudflare(audio_bytes, client=None):
+async def transcribe_audio_cloudflare(audio_bytes, client=None, duration_seconds=None):
     """Transcribe audio on Cloudflare Workers AI (Whisper) and return text.
 
     whisper-large-v3-turbo takes the audio base64-encoded in `audio` and
@@ -2404,11 +2735,19 @@ async def transcribe_audio_cloudflare(audio_bytes, client=None):
             json=payload,
         )
         if is_quota_response(response):
+            mark_cloudflare_quota_exhausted("voice")
             raise TranscriptionError("quota")
         response.raise_for_status()
         text = (response.json()["result"]["text"] or "").strip()
         if not text:
             raise TranscriptionError("empty_transcript")
+        seconds = duration_seconds
+        if not seconds or seconds <= 0:
+            # Telegram voice is Opus at a few KB/s; the cost is tiny either way.
+            seconds = min(len(audio_bytes) / 2500, 900)
+        record_cloudflare_usage(
+            "voice", max(seconds, 1) / 60 * CLOUDFLARE_VOICE_NEURONS_PER_MINUTE
+        )
         return text
     except TranscriptionError:
         raise
@@ -2824,10 +3163,12 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
         raise TranscriptionError("empty_transcript")
     raise TranscriptionError("transcription_failed") from state["last_error"]
 
-async def transcribe_audio_bytes(audio_bytes, mime_type="audio/ogg", client=None, gemini_client=None):
+async def transcribe_audio_bytes(audio_bytes, mime_type="audio/ogg", client=None, gemini_client=None, duration_seconds=None):
     """Cloudflare Whisper first, Gemini fallback on quota/absence/failure."""
     try:
-        return await transcribe_audio_cloudflare(audio_bytes, client=client)
+        return await transcribe_audio_cloudflare(
+            audio_bytes, client=client, duration_seconds=duration_seconds
+        )
     except TranscriptionError as cloudflare_error:
         try:
             text = await transcribe_audio_gemini(audio_bytes, mime_type, client=gemini_client)
@@ -2871,7 +3212,8 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
             await replace_voice_waiting(waiting, update, VOICE_TOO_LARGE_TEXT)
             return
         text = await transcribe_audio_bytes(
-            audio_bytes, mime_type, gemini_client=gemini_client_from(context)
+            audio_bytes, mime_type, gemini_client=gemini_client_from(context),
+            duration_seconds=getattr(voice, "duration", None),
         )
     except TranscriptionError as error:
         logger.warning("Voice status=transcription_failed reason=%s", error.status)
@@ -3105,6 +3447,10 @@ async def diagnose_providers(app):
                 text = (response.choices[0].message.content or "") if response.choices else ""
             logger.info("DIAG %s model=%s status=ok latency_ms=%d text=%r",
                         provider.name, model, (time.monotonic() - started) * 1000, (text or "")[:40])
+            if provider.name == "cloudflare":
+                record_cloudflare_usage(
+                    "text", estimate_cloudflare_text_neurons(20, len(text or ""))
+                )
         except Exception as error:
             logger.warning("DIAG %s model=%s status=%s latency_ms=%d error=%s",
                            provider.name, model, provider_error_status(error),
@@ -3136,6 +3482,12 @@ def main():
         "; ".join(
             "%s=%s" % (provider.name, ",".join(provider_models(provider))) for provider in providers
         ) or "none",
+    )
+    logger.info(
+        "Cloudflare quota guard: daily_neurons=%.0f text_budget=%.0f media_reserve=%.0f%s",
+        CLOUDFLARE_DAILY_NEURONS, CLOUDFLARE_TEXT_NEURON_BUDGET,
+        CLOUDFLARE_MEDIA_RESERVE_NEURONS,
+        " (disabled)" if CLOUDFLARE_TEXT_NEURON_BUDGET <= 0 else "",
     )
     if not any(provider.name != "gemini" or resolve_model_plan() for provider in providers):
         raise RuntimeError("Configure at least one reply provider in environment or .env.")
