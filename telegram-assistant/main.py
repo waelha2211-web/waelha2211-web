@@ -2512,22 +2512,66 @@ GEMINI_TRANSCRIPTION_RETRYABLE = {
 
 
 def gemini_transcription_config(timeout_seconds):
-    """generate_content config for one transcription attempt.
+    """generate_content config for one transcription attempt: minimal.
 
-    Temperature 0 for a verbatim transcript, the same minimal-thinking
-    setting as chat, and the per-request HTTP timeout (milliseconds in
-    HttpOptions) so the SDK enforces this attempt's budget itself.
+    On 2026-12-16 the fallback was rejected instantly with 400 at both
+    models while the log hid the error text. The payload then carried
+    chat's thinking config (thinking_level=MINIMAL) and temperature=0;
+    either can be invalid for a given model on generate_content even
+    when interactions accepts it, and neither is needed to transcribe.
+    So the request is now just the prompt plus the inline audio part,
+    with only the per-request HTTP timeout (milliseconds in HttpOptions)
+    so the SDK enforces this attempt's budget itself, and automatic
+    function calling disabled (no tools are sent; the SDK otherwise
+    enables AFC by default, one more variable in a rejected request).
     """
-    level = os.getenv("GEMINI_THINKING_LEVEL", "MINIMAL").strip().upper()
-    if level in ("", "OFF", "NONE"):
-        thinking = types.ThinkingConfig(thinking_budget=0)
-    else:
-        thinking = types.ThinkingConfig(thinking_level=level)
-    return types.GenerateContentConfig(
-        temperature=0,
-        thinking_config=thinking,
-        http_options=types.HttpOptions(timeout=int(timeout_seconds * 1000)),
-    )
+    kwargs = {"http_options": types.HttpOptions(timeout=int(timeout_seconds * 1000))}
+    afc = getattr(types, "AutomaticFunctionCallingConfig", None)
+    if afc is not None:
+        try:
+            return types.GenerateContentConfig(
+                automatic_function_calling=afc(disable=True), **kwargs
+            )
+        except Exception:
+            pass
+    return types.GenerateContentConfig(**kwargs)
+
+
+def gemini_error_detail(error, limit=500):
+    """Full provider error text for the log, truncated and key-free.
+
+    A bare "error=400" hid why Gemini rejected transcription on
+    2026-12-16; the message body is what distinguishes a bad mime type
+    from a bad config field. Never include credentials: redact
+    API-key-looking tokens before logging.
+    """
+    detail = " ".join(str(error or "").split())
+    detail = re.sub(r"AIza[0-9A-Za-z_\-]{10,}", "[redacted]", detail)
+    detail = re.sub(r"(?i)(api[_-]?key|key)=[^&\s\"']+", r"\1=[redacted]", detail)
+    if len(detail) > limit:
+        detail = detail[:limit] + "…"
+    return detail or error.__class__.__name__
+
+
+def gemini_transcription_mime_candidates(audio_bytes, mime_type):
+    """Mime labels to try for this audio, most accurate first.
+
+    Telegram voice notes are Opus inside an OGG container. Labelling
+    them audio/ogg makes the decoder expect OGG/Vorbis and is a prime
+    suspect for the instant 400s on 2026-12-16; audio/opus is on
+    Gemini's documented supported list. Detect the OpusHead magic and
+    label it opus first, keeping ogg as the 400 fallback (and the
+    reverse when the caller already said opus). Other formats keep
+    their given label only.
+    """
+    mime = (mime_type or "audio/ogg").split(";")[0].strip().lower() or "audio/ogg"
+    if b"OpusHead" in (audio_bytes or b"")[:128]:
+        return ["audio/opus", "audio/ogg"]
+    if mime == "audio/ogg":
+        return ["audio/ogg", "audio/opus"]
+    if mime == "audio/opus":
+        return ["audio/opus", "audio/ogg"]
+    return [mime]
 
 
 async def call_gemini_generate_content(client, model, contents, config):
@@ -2550,14 +2594,22 @@ async def call_gemini_generate_content(client, model, contents, config):
 async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=None):
     """Transcribe via Gemini generate_content; raises TranscriptionError.
 
-    Audio goes through generate_content with an inline Part.from_bytes
-    (audio/ogg is a documented supported format; Telegram voice notes are
-    OGG/Opus), NOT interactions: on 2026-12-16 audio over interactions
+    Audio goes through generate_content with an inline Part.from_bytes,
+    NOT interactions: on 2026-12-16 audio over interactions
     hung or failed on every attempt at these models (Flash timed out at
     20s three times, the heavy model hung 120s) while text chat over
     interactions answered instantly. There is no silent fallback back to
     interactions; a generate_content failure is logged per attempt and
     surfaces as the usual Arabic failure message.
+
+    The payload is deliberately minimal (prompt + audio part, no
+    thinking/temperature config carried over from chat) and the mime
+    label follows the actual codec: Telegram voice is Opus in OGG, so
+    it is sent as audio/opus (documented as supported), with the other
+    ogg/opus label retried immediately on a 400. That same day the
+    first generate_content version (audio/ogg label plus chat thinking
+    config) was rejected instantly with 400 at both models and the log
+    hid the error text, so failures now log the full provider message.
 
     Strategy: retry the fast Flash model up to 3 times with growing
     backoff on transient errors (45s per attempt), then the heavy model
@@ -2572,11 +2624,9 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
     backup = models[1] if len(models) > 1 else None
     total_seconds, attempt_seconds, backup_seconds = gemini_transcription_timeouts()
     deadline = time.monotonic() + total_seconds
-    media_mime = mime_type or "audio/ogg"
-    contents = [
-        GEMINI_TRANSCRIPTION_PROMPT,
-        types.Part.from_bytes(data=audio_bytes, mime_type=media_mime),
-    ]
+    mime_candidates = gemini_transcription_mime_candidates(audio_bytes, mime_type)
+    mime_index = 0
+    media_mime = mime_candidates[0]
     # (model, attempt number, planned timeout, is_backup)
     plan = [
         (flash, number, attempt_seconds, False)
@@ -2609,6 +2659,10 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
         text = ""
         error = None
         try:
+            contents = [
+                GEMINI_TRANSCRIPTION_PROMPT,
+                types.Part.from_bytes(data=audio_bytes, mime_type=media_mime),
+            ]
             result = await asyncio.wait_for(
                 call_gemini_generate_content(
                     client,
@@ -2629,8 +2683,8 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
         if error is None and text:
             logger.info(
                 "Voice gemini_fallback status=ok api=generate_content model=%s "
-                "attempt=%d chars=%d latency_ms=%d",
-                model, attempt, len(text), latency_ms,
+                "attempt=%d mime=%s chars=%d latency_ms=%d",
+                model, attempt, media_mime, len(text), latency_ms,
             )
             return text
         if error is None:
@@ -2647,9 +2701,28 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
             status = provider_error_status(error)
             logger.warning(
                 "Voice gemini_fallback status=failed api=generate_content model=%s "
-                "attempt=%d error=%s latency_ms=%d",
-                model, attempt, status, latency_ms,
+                "attempt=%d mime=%s error=%s latency_ms=%d detail=%s",
+                model, attempt, media_mime, status, latency_ms,
+                gemini_error_detail(error),
             )
+        if (
+            error is not None
+            and status == 400
+            and mime_index + 1 < len(mime_candidates)
+        ):
+            # Rejected instantly: the mime label is the prime suspect
+            # (Opus labelled ogg or vice versa). Retry the same model
+            # and attempt at once with the other documented label; this
+            # does not consume a Flash retry or add backoff.
+            mime_index += 1
+            media_mime = mime_candidates[mime_index]
+            logger.warning(
+                "Voice gemini_fallback status=mime_retry api=generate_content "
+                "model=%s attempt=%d mime=%s",
+                model, attempt, media_mime,
+            )
+            index -= 1
+            continue
         if is_backup:
             break
         retryable = error is None or status in GEMINI_TRANSCRIPTION_RETRYABLE
