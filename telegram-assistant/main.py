@@ -166,6 +166,10 @@ IMAGE_USAGE_TEXT = "اكتب وصف الصورة بعد الأمر، مثال: /
 CLOUDFLARE_WHISPER_MODEL = os.getenv(
     "CLOUDFLARE_WHISPER_MODEL", "@cf/openai/whisper-large-v3-turbo"
 ).strip() or "@cf/openai/whisper-large-v3-turbo"
+# Pin the spoken language: without it Whisper auto-detects, and short Arabic
+# voice notes were misheard as other languages entirely. Set the variable to
+# an empty value to return to auto-detection.
+CLOUDFLARE_WHISPER_LANGUAGE = os.getenv("CLOUDFLARE_WHISPER_LANGUAGE", "ar").strip()
 VOICE_TRANSCRIPTION_TIMEOUT_SECONDS = positive_seconds(
     "VOICE_TRANSCRIPTION_TIMEOUT_SECONDS", 90
 )
@@ -195,11 +199,11 @@ MEMORY_PROVIDER_ORDER = os.getenv("MEMORY_PROVIDER_ORDER", "").strip()
 PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
 DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq"
 RATE_LIMIT_ANSWER_TEXT = (
-    "وصلنا مؤقتاً لحدّ الطلبات المتاح في نماذج Gemini المجانية. "
+    "وصلنا مؤقتاً لحدّ الطلبات أو الحصة المجانية عند مزوّدي الذكاء الاصطناعي. "
     "جرّب بعد شوي؛ ما في داعي تعيد إرسال الملف إذا كنت أرسلته."
 )
 UNAVAILABLE_ANSWER_TEXT = (
-    "خدمة Gemini عليها ضغط حالياً، وحتى النموذج الاحتياطي لم يستجب. "
+    "مزوّدو الذكاء الاصطناعي عليهم ضغط حالياً ولم يستجب أيٌّ منهم. "
     "جرّب بعد دقيقة أو دقيقتين."
 )
 
@@ -801,7 +805,7 @@ def log_prompt_size(provider_name, messages, system_instruction):
     )
 
 
-async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None):
+async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None, ignore_cooldown=False):
     """Try eligible providers in order. Never mix text from different providers."""
     statuses = []
     if deadline is None:
@@ -812,7 +816,7 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
         if provider.name == "gemini" and not (MEMORY_MODEL.strip() if memory else resolve_model_plan()):
             continue
         started = time.monotonic()
-        if provider.cool_until > started:
+        if provider.cool_until > started and not ignore_cooldown:
             statuses.append(provider.cool_status)
             continue
         if started >= deadline:
@@ -1130,7 +1134,23 @@ async def stream_reply_to_telegram(message, providers, messages, system_instruct
 
     save_answer = True
     try:
-        answer = await walk_providers(providers, messages, system_instruction, on_delta, deadline=deadline)
+        try:
+            answer = await walk_providers(providers, messages, system_instruction, on_delta, deadline=deadline)
+        except NoProvidersAvailable as first_error:
+            if first_error.status != 503 or state["buffer"]:
+                raise
+            # Every provider failed transiently (pressure/timeout) and the
+            # failures just cooled them down, so an immediate user retry
+            # would find them all cooling. One short retry that ignores the
+            # cooldown gives a slow provider a second chance; no text was
+            # shown yet, so nothing can be duplicated.
+            logger.warning("Reply status=all_providers_unavailable_retrying")
+            await asyncio.sleep(3)
+            answer = await walk_providers(
+                providers, messages, system_instruction, on_delta,
+                deadline=time.monotonic() + REPLY_TIMEOUT_SECONDS,
+                ignore_cooldown=True,
+            )
     except NoProvidersAvailable as error:
         save_answer = False
         if error.status == 429:
@@ -2229,12 +2249,21 @@ async def transcribe_audio_bytes(audio_bytes, client=None):
     """Transcribe audio on Cloudflare Workers AI (Whisper) and return text.
 
     whisper-large-v3-turbo takes the audio base64-encoded in `audio` and
-    answers JSON with the transcript in result.text.
+    answers JSON with the transcript in result.text. `task` and `language`
+    are documented optional inputs; language defaults to Arabic here because
+    auto-detection misheard short Arabic notes as other languages.
     """
     account_id, token = cloudflare_credentials()
     if not account_id:
         raise TranscriptionError("not_configured")
     model = os.getenv("CLOUDFLARE_WHISPER_MODEL", "").strip() or CLOUDFLARE_WHISPER_MODEL
+    if "CLOUDFLARE_WHISPER_LANGUAGE" in os.environ:
+        language = os.getenv("CLOUDFLARE_WHISPER_LANGUAGE", "").strip()
+    else:
+        language = CLOUDFLARE_WHISPER_LANGUAGE
+    payload = {"audio": base64.b64encode(audio_bytes).decode("ascii"), "task": "transcribe"}
+    if language:
+        payload["language"] = language
     owns_client = client is None
     if owns_client:
         client = httpx.AsyncClient(timeout=VOICE_TRANSCRIPTION_TIMEOUT_SECONDS)
@@ -2242,7 +2271,7 @@ async def transcribe_audio_bytes(audio_bytes, client=None):
         response = await client.post(
             f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/{model}",
             headers={"Authorization": f"Bearer {token}"},
-            json={"audio": base64.b64encode(audio_bytes).decode("ascii")},
+            json=payload,
         )
         response.raise_for_status()
         text = (response.json()["result"]["text"] or "").strip()
