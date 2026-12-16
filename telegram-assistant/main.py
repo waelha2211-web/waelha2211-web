@@ -2387,45 +2387,73 @@ def clean_transcript(text):
 async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=None):
     """Transcribe via Gemini's audio understanding; raises TranscriptionError.
 
-    Same Interactions API shape the bot already uses for images: an inline
-    base64 media part ({"type": "audio", "data": ..., "mime_type": ...})
-    beside a text part. Telegram voice notes are OGG/Opus (audio/ogg).
+    The Interactions API takes a list of steps, exactly like chat: one
+    user_input step whose content holds the text prompt and the inline
+    base64 media part. A flat part list (the PR #40 shape) is rejected
+    immediately, which is why the fallback never reached the model.
+    Telegram voice notes are OGG/Opus (audio/ogg).
     """
     if client is None:
+        logger.warning("Voice gemini_fallback status=not_configured")
         raise TranscriptionError("not_configured")
-    model = (
+    configured = (
         os.getenv("GEMINI_TRANSCRIPTION_MODEL", "").strip()
         or GEMINI_TRANSCRIPTION_MODEL
         or GEMINI_FALLBACK_MODEL
         or GEMINI_MODEL
     )
+    # A transient 503 on the fast model should not kill the fallback: try
+    # the primary model next, once each, with a short pause between them.
+    models = list(dict.fromkeys(m for m in (configured, GEMINI_MODEL) if m))
     media_type = "video" if (mime_type or "").startswith("video/") else "audio"
-    request = {
-        "model": model,
-        "input": [
-            {"type": "text", "text": GEMINI_TRANSCRIPTION_PROMPT},
-            {
-                "type": media_type,
-                "data": base64.b64encode(audio_bytes).decode("ascii"),
-                "mime_type": mime_type or "audio/ogg",
-            },
-        ],
-        "generation_config": gemini_generation_config(),
+    media_part = {
+        "type": media_type,
+        "data": base64.b64encode(audio_bytes).decode("ascii"),
+        "mime_type": mime_type or "audio/ogg",
     }
-    try:
-        result = await asyncio.wait_for(
-            create_gemini_interaction(client, **request),
-            timeout=VOICE_TRANSCRIPTION_TIMEOUT_SECONDS,
+    last_error = None
+    for attempt, model in enumerate(models):
+        if attempt:
+            await asyncio.sleep(2)
+        logger.info(
+            "Voice gemini_fallback status=attempt model=%s mime=%s bytes=%d",
+            model, media_part["mime_type"], len(audio_bytes),
         )
-        check_gemini_result(result)
-        text = clean_transcript(extract_response_text(result))
-    except TranscriptionError:
-        raise
-    except Exception as error:
-        raise TranscriptionError("transcription_failed") from error
-    if not text:
-        raise TranscriptionError("empty_transcript")
-    return text
+        request = {
+            "model": model,
+            "input": build_conversation_turns(
+                [], GEMINI_TRANSCRIPTION_PROMPT, [media_part]
+            ),
+            "generation_config": gemini_generation_config(),
+        }
+        started = time.monotonic()
+        try:
+            result = await asyncio.wait_for(
+                create_gemini_interaction(client, **request),
+                timeout=VOICE_TRANSCRIPTION_TIMEOUT_SECONDS,
+            )
+            check_gemini_result(result)
+            text = clean_transcript(extract_response_text(result))
+        except Exception as error:
+            last_error = error
+            logger.warning(
+                "Voice gemini_fallback status=failed model=%s error=%s latency_ms=%d",
+                model, provider_error_status(error),
+                (time.monotonic() - started) * 1000,
+            )
+            continue
+        if not text:
+            logger.warning(
+                "Voice gemini_fallback status=empty model=%s latency_ms=%d",
+                model, (time.monotonic() - started) * 1000,
+            )
+            raise TranscriptionError("empty_transcript")
+        logger.info(
+            "Voice gemini_fallback status=ok model=%s chars=%d latency_ms=%d",
+            model, len(text), (time.monotonic() - started) * 1000,
+        )
+        return text
+    raise TranscriptionError("transcription_failed") from last_error
 
 
 async def transcribe_audio_bytes(audio_bytes, mime_type="audio/ogg", client=None, gemini_client=None):
@@ -2702,7 +2730,11 @@ async def diagnose_providers(app):
 
 async def post_init(app):
     await setup_commands(app)
-    asyncio.create_task(diagnose_providers(app))
+    # Provider diagnostics spend real quota (Cloudflare's shared daily free
+    # allocation included) on every deploy/restart, so they are opt-in:
+    # set PROVIDER_DIAGNOSTICS=1 only while actively debugging providers.
+    if os.getenv("PROVIDER_DIAGNOSTICS", "").strip().lower() in ("1", "true", "yes"):
+        asyncio.create_task(diagnose_providers(app))
 
 
 def main():

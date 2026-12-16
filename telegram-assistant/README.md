@@ -134,6 +134,8 @@
 # CLOUDFLARE_WHISPER_LANGUAGE=ar
 # تفريغ احتياطي عبر Gemini عند استنفاد حصة Cloudflare أو غيابها؛ الافتراضي نموذج Gemini الاحتياطي.
 # GEMINI_TRANSCRIPTION_MODEL=gemini-3.8-flash
+# تشخيص المزوّدين عند الإقلاع يستهلك حصة حقيقية؛ فعّله فقط أثناء تصحيح الأعطال.
+# PROVIDER_DIAGNOSTICS=1
 # مهلة أول نص لآخر مزوّد ولإعادة المحاولة عند فشل الكل (ثوانٍ).
 # LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS=30
 # PROVIDER_TIMEOUT_COOLDOWN_SECONDS=15
