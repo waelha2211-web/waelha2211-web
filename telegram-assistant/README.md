@@ -119,7 +119,7 @@
 # الترتيب وأزمنة الانتظار بالثواني.
 # PROVIDER_ORDER=gemini,cloudflare,ifm,groq
 # PROVIDER_COOLDOWN_SECONDS=60
-# FIRST_TEXT_TIMEOUT_SECONDS=8
+# FIRST_TEXT_TIMEOUT_SECONDS=20
 
 # التوجيه السريع: الرسائل القصيرة اليومية تذهب أولاً للمزوّد السريع ثم
 # بقية الترتيب احتياطياً؛ الطويلة/المعقدة والمرفقات تبقى على الترتيب أعلاه.
@@ -133,7 +133,8 @@
 # CLOUDFLARE_WHISPER_MODEL=@cf/openai/whisper-large-v3-turbo
 # CLOUDFLARE_WHISPER_LANGUAGE=ar
 # مهلة أول نص لآخر مزوّد ولإعادة المحاولة عند فشل الكل (ثوانٍ).
-# LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS=25
+# LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS=30
+# PROVIDER_TIMEOUT_COOLDOWN_SECONDS=15
 
 # استخراج الذاكرة: ترتيب مزوّديه ومهلته بالثواني. يُجرّب أول مزوّد متاح فقط.
 # بدون MEMORY_PROVIDER_ORDER يتبع ترتيب الردود أعلاه.

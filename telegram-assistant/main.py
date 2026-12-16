@@ -131,12 +131,21 @@ MAX_HISTORY_MESSAGES = max(20, HISTORY_MAX_MESSAGES, HISTORY_MAX_MESSAGES_GEMINI
 STORED_MEMORY_MAX_CHARS = 6000
 
 PROVIDER_COOLDOWN_SECONDS = positive_seconds("PROVIDER_COOLDOWN_SECONDS", 60)
-FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds("FIRST_TEXT_TIMEOUT_SECONDS", 8)
+# Render logs (2026-12-16) showed both real providers cut at ~10s before
+# their first token during a slow spell, so the default budget must absorb
+# temporary slowness; a healthy fast provider still answers in ~1-2s and the
+# animated placeholder covers the wait. NOTE: an explicit
+# FIRST_TEXT_TIMEOUT_SECONDS in the Render environment overrides this default.
+FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds("FIRST_TEXT_TIMEOUT_SECONDS", 20)
 # The last provider in line (and the all-failed retry) gets a longer first-text
 # budget: 8s can cut a heavy model before its first token, and with only two
 # real providers configured that read as "everyone is down".
 LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds(
-    "LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS", 25
+    "LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS", 30
+)
+# A timeout-triggered cooldown is short: slowness is usually transient.
+PROVIDER_TIMEOUT_COOLDOWN_SECONDS = positive_seconds(
+    "PROVIDER_TIMEOUT_COOLDOWN_SECONDS", 15
 )
 # Short everyday messages go to the fast provider first (Cloudflare by
 # default) instead of waiting on the heavier primary; longer or complex
@@ -206,7 +215,7 @@ def is_quota_response(response):
 # reply budget. Every gap between fragments is capped by this value, including
 # the gap before the first one, and a longer gap ends that provider's stream.
 STREAM_STALL_TIMEOUT_SECONDS = positive_seconds("STREAM_STALL_TIMEOUT_SECONDS", 20)
-REPLY_TIMEOUT_SECONDS = 60
+REPLY_TIMEOUT_SECONDS = positive_seconds("REPLY_TIMEOUT_SECONDS", 90)
 # Memory extraction is a background call with its own budget and its own provider
 # preference, so a slow memory answer can never slow down or cool down a reply.
 MEMORY_EXTRACTION_TIMEOUT_SECONDS = positive_seconds("MEMORY_EXTRACTION_TIMEOUT_SECONDS", 20)
@@ -341,7 +350,12 @@ class ReplyProvider:
         # with few providers configured, one slow start cascaded into every
         # provider cooling at once. Two in a row still opens the breaker.
         if status in (401, 402, 429, "network") or self.server_failures >= 2:
-            self.cool_until = time.monotonic() + PROVIDER_COOLDOWN_SECONDS
+            cooldown = (
+                PROVIDER_TIMEOUT_COOLDOWN_SECONDS
+                if status in ("timeout", "stalled")
+                else PROVIDER_COOLDOWN_SECONDS
+            )
+            self.cool_until = time.monotonic() + cooldown
             self.cool_status = status
             logger.warning("Provider %s cooling down: status=%s", self.name, status)
 
