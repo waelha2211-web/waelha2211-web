@@ -130,7 +130,17 @@ MAX_HISTORY_MESSAGES = max(20, HISTORY_MAX_MESSAGES, HISTORY_MAX_MESSAGES_GEMINI
 STORED_MEMORY_MAX_CHARS = 6000
 
 PROVIDER_COOLDOWN_SECONDS = positive_seconds("PROVIDER_COOLDOWN_SECONDS", 60)
-FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds("FIRST_TEXT_TIMEOUT_SECONDS", 15)
+FIRST_TEXT_TIMEOUT_SECONDS = positive_seconds("FIRST_TEXT_TIMEOUT_SECONDS", 8)
+# Short everyday messages go to the fast provider first (Cloudflare by
+# default) instead of waiting on the heavier primary; longer or complex
+# messages and attachments keep the configured PROVIDER_ORDER. Set
+# FAST_ROUTE_MAX_CHARS=0 to disable fast routing entirely.
+FAST_ROUTE_PROVIDER = os.getenv("FAST_ROUTE_PROVIDER", "cloudflare").strip().lower()
+FAST_ROUTE_MAX_CHARS = (
+    0 if os.getenv("FAST_ROUTE_MAX_CHARS", "").strip() == "0"
+    else positive_int("FAST_ROUTE_MAX_CHARS", 280)
+)
+FAST_ROUTE_HISTORY_MESSAGES = positive_int("FAST_ROUTE_HISTORY_MESSAGES", 4)
 # A provider that accepts the stream and then goes quiet must not hold the whole
 # reply budget. Every gap between fragments is capped by this value, including
 # the gap before the first one, and a longer gap ends that provider's stream.
@@ -461,6 +471,46 @@ async def gemini_fragments(provider, model, messages, system_instruction):
     result = await create_gemini_interaction(client, **request)
     check_gemini_result(result)
     yield extract_response_text(result)
+
+
+# Markers that make even a short message "heavy": code, links to read, or an
+# explicit request for analysis/writing work. Those stay on the normal order
+# (Gemini first) where quality matters more than the first token's speed.
+HEAVY_MESSAGE_MARKERS = (
+    "```", "http://", "https://",
+    "اكتب كود", "برمج", "حلّل", "حلل", "لخّص", "لخص", "ترجم",
+    "مقال", "قارن", "ابحث", "صمّم", "صمم", "ابني موقع", "ابنِ موقع",
+)
+
+
+def is_fast_route_message(prompt, media_items=None):
+    """True when a message is short and simple enough for the fast provider."""
+    if media_items or FAST_ROUTE_MAX_CHARS <= 0:
+        return False
+    text = (prompt or "").strip()
+    if not text or len(text) > FAST_ROUTE_MAX_CHARS:
+        return False
+    if text.count("\n") > 3:
+        return False
+    lowered = text.lower()
+    return not any(marker in lowered for marker in HEAVY_MESSAGE_MARKERS)
+
+
+def routed_providers(providers, prompt, media_items=None):
+    """Provider order for one message.
+
+    Short everyday messages try the fast provider first and then fall back
+    through the rest of the configured order unchanged, so a fast-provider
+    failure still lands on Gemini. Everything else keeps the configured
+    order exactly as before.
+    """
+    providers = list(providers)
+    if not is_fast_route_message(prompt, media_items):
+        return providers, False
+    fast = next((p for p in providers if p.name == FAST_ROUTE_PROVIDER), None)
+    if fast is None or providers[0] is fast:
+        return providers, fast is not None
+    return [fast] + [p for p in providers if p is not fast], True
 
 
 def instruction_for(provider_name, system_instruction):
@@ -1925,9 +1975,16 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
     save_conversation_message(chat_id, user_id, "user", prompt)
     save_message(chat_id, "user", prompt)
     providers = context.application.bot_data["providers"]
+    reply_providers, fast_routed = routed_providers(providers, prompt, media_items)
+    if fast_routed:
+        # A short everyday message needs only the newest turns; a leaner
+        # prompt is the other half of a fast first token. The full history
+        # stays in the database and heavy messages keep their full budget.
+        history = trim_history(history, FAST_ROUTE_HISTORY_MESSAGES, HISTORY_MAX_CHARS // 2)
+        logger.info("Route fast provider=%s chars=%d", reply_providers[0].name, len(prompt.strip()))
     reply_started = time.monotonic()
     answer = await stream_reply_to_telegram(
-        message, providers, (history, prompt, media_items), system_instruction, deadline=deadline,
+        message, reply_providers, (history, prompt, media_items), system_instruction, deadline=deadline,
     )
     reply_seconds = time.monotonic() - reply_started
     if answer:
