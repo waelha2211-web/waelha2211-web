@@ -199,6 +199,11 @@ GEMINI_TRANSCRIPTION_MODEL = os.getenv("GEMINI_TRANSCRIPTION_MODEL", "").strip()
 # errors, the heavy model is only a short last resort, and the whole
 # fallback is capped at ~90s. GEMINI_TRANSCRIPTION_TIMEOUT_SECONDS is the
 # legacy name for the total cap and is still honoured (clamped to 90).
+# The fallback calls generate_content, not interactions: on 2026-12-16
+# audio over interactions hung or failed on every attempt (Flash timed
+# out at 20s three times, the heavy model hung 120s) while text chat over
+# interactions answered instantly, so audio transcription uses the
+# documented generate_content inline-audio path instead.
 GEMINI_TRANSCRIPTION_TOTAL_TIMEOUT_SECONDS = min(
     90.0,
     positive_seconds(
@@ -207,7 +212,7 @@ GEMINI_TRANSCRIPTION_TOTAL_TIMEOUT_SECONDS = min(
     ),
 )
 GEMINI_TRANSCRIPTION_ATTEMPT_TIMEOUT_SECONDS = positive_seconds(
-    "GEMINI_TRANSCRIPTION_ATTEMPT_TIMEOUT_SECONDS", 20
+    "GEMINI_TRANSCRIPTION_ATTEMPT_TIMEOUT_SECONDS", 45
 )
 GEMINI_TRANSCRIPTION_BACKUP_TIMEOUT_SECONDS = positive_seconds(
     "GEMINI_TRANSCRIPTION_BACKUP_TIMEOUT_SECONDS", 30
@@ -2506,31 +2511,72 @@ GEMINI_TRANSCRIPTION_RETRYABLE = {
 }
 
 
-async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=None):
-    """Transcribe via Gemini's audio understanding; raises TranscriptionError.
+def gemini_transcription_config(timeout_seconds):
+    """generate_content config for one transcription attempt.
 
-    Strategy (2026-12-16 log: Flash 503 in 6s, heavy primary hung 120s):
-    retry the fast Flash model up to 3 times with growing backoff on
-    transient errors, then the heavy model once as a short last resort
-    (30s max), all inside a ~90s total cap. The Interactions API takes a
-    list of steps, exactly like chat: one user_input step whose content
-    holds the text prompt and the inline base64 media part (audio/ogg is
-    a documented supported format). Telegram voice notes are OGG/Opus.
+    Temperature 0 for a verbatim transcript, the same minimal-thinking
+    setting as chat, and the per-request HTTP timeout (milliseconds in
+    HttpOptions) so the SDK enforces this attempt's budget itself.
+    """
+    level = os.getenv("GEMINI_THINKING_LEVEL", "MINIMAL").strip().upper()
+    if level in ("", "OFF", "NONE"):
+        thinking = types.ThinkingConfig(thinking_budget=0)
+    else:
+        thinking = types.ThinkingConfig(thinking_level=level)
+    return types.GenerateContentConfig(
+        temperature=0,
+        thinking_config=thinking,
+        http_options=types.HttpOptions(timeout=int(timeout_seconds * 1000)),
+    )
+
+
+async def call_gemini_generate_content(client, model, contents, config):
+    """One generate_content call; async surface first, sync in a thread."""
+    generate = getattr(
+        getattr(getattr(client, "aio", None), "models", None),
+        "generate_content",
+        None,
+    )
+    if callable(generate):
+        return await generate(model=model, contents=contents, config=config)
+    generate = getattr(getattr(client, "models", None), "generate_content", None)
+    if callable(generate):
+        return await asyncio.to_thread(
+            generate, model=model, contents=contents, config=config
+        )
+    raise RuntimeError("Gemini client exposes no generate_content")
+
+
+async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=None):
+    """Transcribe via Gemini generate_content; raises TranscriptionError.
+
+    Audio goes through generate_content with an inline Part.from_bytes
+    (audio/ogg is a documented supported format; Telegram voice notes are
+    OGG/Opus), NOT interactions: on 2026-12-16 audio over interactions
+    hung or failed on every attempt at these models (Flash timed out at
+    20s three times, the heavy model hung 120s) while text chat over
+    interactions answered instantly. There is no silent fallback back to
+    interactions; a generate_content failure is logged per attempt and
+    surfaces as the usual Arabic failure message.
+
+    Strategy: retry the fast Flash model up to 3 times with growing
+    backoff on transient errors (45s per attempt), then the heavy model
+    once as a short last resort (30s max, kept because the path changed;
+    it never gets minutes again), all inside a ~90s total cap.
     """
     if client is None:
-        logger.warning("Voice gemini_fallback status=not_configured")
+        logger.warning("Voice gemini_fallback status=not_configured api=generate_content")
         raise TranscriptionError("not_configured")
     models = gemini_transcription_models()
     flash = models[0]
     backup = models[1] if len(models) > 1 else None
     total_seconds, attempt_seconds, backup_seconds = gemini_transcription_timeouts()
     deadline = time.monotonic() + total_seconds
-    media_type = "video" if (mime_type or "").startswith("video/") else "audio"
-    media_part = {
-        "type": media_type,
-        "data": base64.b64encode(audio_bytes).decode("ascii"),
-        "mime_type": mime_type or "audio/ogg",
-    }
+    media_mime = mime_type or "audio/ogg"
+    contents = [
+        GEMINI_TRANSCRIPTION_PROMPT,
+        types.Part.from_bytes(data=audio_bytes, mime_type=media_mime),
+    ]
     # (model, attempt number, planned timeout, is_backup)
     plan = [
         (flash, number, attempt_seconds, False)
@@ -2547,49 +2593,43 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
         remaining = deadline - time.monotonic()
         if remaining <= 1:
             logger.warning(
-                "Voice gemini_fallback status=budget_exhausted model=%s", model
+                "Voice gemini_fallback status=budget_exhausted api=generate_content model=%s",
+                model,
             )
             break
         timeout_seconds = min(planned_timeout, remaining)
         logger.info(
-            "Voice gemini_fallback status=attempt model=%s attempt=%d/%d "
-            "timeout_s=%.0f mime=%s bytes=%d",
+            "Voice gemini_fallback status=attempt api=generate_content model=%s "
+            "attempt=%d/%d timeout_s=%.0f mime=%s bytes=%d",
             model, attempt,
             1 if is_backup else GEMINI_TRANSCRIPTION_FLASH_ATTEMPTS,
-            timeout_seconds, media_part["mime_type"], len(audio_bytes),
+            timeout_seconds, media_mime, len(audio_bytes),
         )
-        request = {
-            "model": model,
-            "input": build_conversation_turns(
-                [], GEMINI_TRANSCRIPTION_PROMPT, [media_part]
-            ),
-            "generation_config": gemini_generation_config(),
-        }
         started = time.monotonic()
         text = ""
         error = None
         try:
-            # The per-request timeout is the one the SDK enforces; without
-            # it create_gemini_interaction applies the 30s chat HTTP timeout.
             result = await asyncio.wait_for(
-                create_gemini_interaction(
+                call_gemini_generate_content(
                     client,
-                    timeout=httpx.Timeout(
-                        timeout_seconds, connect=min(10.0, timeout_seconds)
-                    ),
-                    **request,
+                    model,
+                    contents,
+                    gemini_transcription_config(timeout_seconds),
                 ),
                 timeout=timeout_seconds,
             )
-            check_gemini_result(result)
-            text = clean_transcript(extract_response_text(result))
+            try:
+                raw_text = result.text
+            except Exception:
+                raw_text = ""
+            text = clean_transcript(raw_text or extract_response_text(result))
         except Exception as caught:
             error = caught
         latency_ms = (time.monotonic() - started) * 1000
         if error is None and text:
             logger.info(
-                "Voice gemini_fallback status=ok model=%s attempt=%d "
-                "chars=%d latency_ms=%d",
+                "Voice gemini_fallback status=ok api=generate_content model=%s "
+                "attempt=%d chars=%d latency_ms=%d",
                 model, attempt, len(text), latency_ms,
             )
             return text
@@ -2597,8 +2637,8 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
             last_empty = True
             status = "empty"
             logger.warning(
-                "Voice gemini_fallback status=empty model=%s attempt=%d "
-                "latency_ms=%d",
+                "Voice gemini_fallback status=empty api=generate_content model=%s "
+                "attempt=%d latency_ms=%d",
                 model, attempt, latency_ms,
             )
         else:
@@ -2606,8 +2646,8 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
             last_empty = False
             status = provider_error_status(error)
             logger.warning(
-                "Voice gemini_fallback status=failed model=%s attempt=%d "
-                "error=%s latency_ms=%d",
+                "Voice gemini_fallback status=failed api=generate_content model=%s "
+                "attempt=%d error=%s latency_ms=%d",
                 model, attempt, status, latency_ms,
             )
         if is_backup:
@@ -2630,7 +2670,8 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
             # Not enough budget for another Flash try plus a useful
             # attempt; preserve what is left for the backup model.
             logger.warning(
-                "Voice gemini_fallback status=retry_skipped_budget model=%s",
+                "Voice gemini_fallback status=retry_skipped_budget "
+                "api=generate_content model=%s",
                 model,
             )
             if backup:
@@ -2639,8 +2680,8 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
                 continue
             break
         logger.info(
-            "Voice gemini_fallback status=retry model=%s attempt=%d "
-            "delay_s=%.0f",
+            "Voice gemini_fallback status=retry api=generate_content model=%s "
+            "attempt=%d delay_s=%.0f",
             model, attempt + 1, delay,
         )
         await asyncio.sleep(delay)
