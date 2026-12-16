@@ -192,6 +192,13 @@ VOICE_TRANSCRIPTION_TIMEOUT_SECONDS = positive_seconds(
 # transcription falls back to Gemini (already configured for chat) so voice
 # notes keep working instead of stopping with the quota.
 GEMINI_TRANSCRIPTION_MODEL = os.getenv("GEMINI_TRANSCRIPTION_MODEL", "").strip()
+# Gemini audio understanding can be much slower than chat first-token latency,
+# even for a tiny voice note. Give each transcription attempt its own long
+# budget (90s floor) instead of inheriting the 30s chat HTTP timeout; the
+# per-request override below is what actually reaches the SDK.
+GEMINI_TRANSCRIPTION_TIMEOUT_SECONDS = max(
+    90.0, positive_seconds("GEMINI_TRANSCRIPTION_TIMEOUT_SECONDS", 120)
+)
 GEMINI_TRANSCRIPTION_PROMPT = (
     "فرّغ هذا التسجيل الصوتي العربي حرفياً كما قيل تماماً، "
     "وأعد النص المفرّغ فقط دون أي شرح أو مقدمة أو علامات اقتباس."
@@ -207,6 +214,7 @@ VOICE_QUOTA_TEXT = (
 )
 VOICE_FAILED_TEXT = "ما قدرت اسمع الرسالة الصوتية منيح هالمرة. جرّب تعيدها أو اكتبها كتابة."
 VOICE_TOO_LARGE_TEXT = "الرسالة الصوتية كبيرة. ابعت تسجيلاً أقصر من 15 ميغابايت."
+VOICE_WAITING_TEXT = "🎙️ عم اسمعك… عم فرّغ رسالتك الصوتية"
 # Cloudflare's free Workers AI quota is daily and shared by fast routing,
 # images and transcription; say so plainly instead of a generic retry hint.
 CLOUDFLARE_QUOTA_TEXT = (
@@ -492,12 +500,18 @@ def streaming_not_supported(error):
     ))
 
 
-async def create_gemini_interaction(client, **request):
+async def create_gemini_interaction(client, timeout=None, **request):
     create = getattr(getattr(getattr(client, "aio", None), "interactions", None), "create", None)
     if callable(create):
-        return await create(timeout=PROVIDER_HTTP_TIMEOUT, **request)
+        return await create(
+            timeout=PROVIDER_HTTP_TIMEOUT if timeout is None else timeout, **request
+        )
     # Some SDK builds only expose the synchronous API. Don't stream from a thread.
-    return await asyncio.to_thread(client.interactions.create, **request)
+    return await asyncio.to_thread(
+        client.interactions.create,
+        timeout=PROVIDER_HTTP_TIMEOUT if timeout is None else timeout,
+        **request,
+    )
 
 
 def gemini_generation_config():
@@ -2384,6 +2398,57 @@ def clean_transcript(text):
     return cleaned
 
 
+def gemini_transcription_models():
+    """Fast Flash first for transcription, primary model only as backup.
+
+    The chat settings cannot be trusted for this order: GEMINI_MODEL,
+    GEMINI_FALLBACK_MODEL or GEMINI_TRANSCRIPTION_MODEL may name the heavy
+    model first (Render logs on 2026-12-16 showed hydrogen attempted before
+    flash). So pick by name: the first Flash model among the configured
+    candidates always goes first, then one non-Flash backup. If no Flash
+    model is configured at all, the known fast default is tried first and
+    the configured model remains the backup.
+    """
+    configured = (
+        os.getenv("GEMINI_TRANSCRIPTION_MODEL", "").strip()
+        or GEMINI_TRANSCRIPTION_MODEL
+    )
+    candidates = list(dict.fromkeys(
+        model.strip()
+        for model in (configured, GEMINI_FALLBACK_MODEL, GEMINI_MODEL)
+        if model and model.strip()
+    ))
+    flash = next((m for m in candidates if "flash" in m.lower()), "gemini-3.8-flash")
+    backup = next((m for m in candidates if m != flash), None)
+    return [flash] + ([backup] if backup else [])
+
+
+async def send_voice_waiting(update):
+    """Progress message from the moment the voice note arrives.
+
+    Transcription can take a minute on the Gemini fallback; without this the
+    bot looks silent until the result. A failure to send it must never block
+    transcription itself.
+    """
+    try:
+        return await update.message.reply_text(VOICE_WAITING_TEXT)
+    except Exception:
+        logger.warning("Voice status=waiting_message_failed")
+        return None
+
+
+async def replace_voice_waiting(waiting, update, text):
+    """Turn the progress message into the outcome (heard text or failure)."""
+    if waiting is not None and await safe_edit_message(waiting, text):
+        return
+    if waiting is not None:
+        try:
+            await waiting.delete()
+        except Exception:
+            pass
+    await update.message.reply_text(text)
+
+
 async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=None):
     """Transcribe via Gemini's audio understanding; raises TranscriptionError.
 
@@ -2396,15 +2461,16 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
     if client is None:
         logger.warning("Voice gemini_fallback status=not_configured")
         raise TranscriptionError("not_configured")
-    configured = (
-        os.getenv("GEMINI_TRANSCRIPTION_MODEL", "").strip()
-        or GEMINI_TRANSCRIPTION_MODEL
-        or GEMINI_FALLBACK_MODEL
-        or GEMINI_MODEL
+    # Flash first always; a transient 503/failure on it falls through to the
+    # primary model once, with a short pause between attempts.
+    models = gemini_transcription_models()
+    timeout_seconds = max(
+        90.0,
+        positive_seconds(
+            "GEMINI_TRANSCRIPTION_TIMEOUT_SECONDS",
+            GEMINI_TRANSCRIPTION_TIMEOUT_SECONDS,
+        ),
     )
-    # A transient 503 on the fast model should not kill the fallback: try
-    # the primary model next, once each, with a short pause between them.
-    models = list(dict.fromkeys(m for m in (configured, GEMINI_MODEL) if m))
     media_type = "video" if (mime_type or "").startswith("video/") else "audio"
     media_part = {
         "type": media_type,
@@ -2428,9 +2494,16 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
         }
         started = time.monotonic()
         try:
+            # The per-request timeout is the one the SDK enforces; without
+            # it create_gemini_interaction applies the 30s chat HTTP timeout
+            # and slow transcription dies there despite the outer wait_for.
             result = await asyncio.wait_for(
-                create_gemini_interaction(client, **request),
-                timeout=VOICE_TRANSCRIPTION_TIMEOUT_SECONDS,
+                create_gemini_interaction(
+                    client,
+                    timeout=httpx.Timeout(timeout_seconds, connect=10),
+                    **request,
+                ),
+                timeout=timeout_seconds,
             )
             check_gemini_result(result)
             text = clean_transcript(extract_response_text(result))
@@ -2494,29 +2567,32 @@ async def handle_voice_message(update: Update, context: ContextTypes.DEFAULT_TYP
     if voice.file_size and voice.file_size > MAX_UPLOAD_BYTES:
         await update.message.reply_text(VOICE_TOO_LARGE_TEXT)
         return
+    waiting = await send_voice_waiting(update)
     try:
         await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
         telegram_file = await context.bot.get_file(voice.file_id)
         audio_bytes = bytes(await telegram_file.download_as_bytearray())
         if len(audio_bytes) > MAX_UPLOAD_BYTES:
-            await update.message.reply_text(VOICE_TOO_LARGE_TEXT)
+            await replace_voice_waiting(waiting, update, VOICE_TOO_LARGE_TEXT)
             return
         text = await transcribe_audio_bytes(
             audio_bytes, mime_type, gemini_client=gemini_client_from(context)
         )
     except TranscriptionError as error:
         logger.warning("Voice status=transcription_failed reason=%s", error.status)
-        await update.message.reply_text(
-            VOICE_QUOTA_TEXT if error.status == "quota" else VOICE_FAILED_TEXT
+        await replace_voice_waiting(
+            waiting,
+            update,
+            VOICE_QUOTA_TEXT if error.status == "quota" else VOICE_FAILED_TEXT,
         )
         return
     except Exception:
         logger.warning("Voice status=transcription_failed")
-        await update.message.reply_text(VOICE_FAILED_TEXT)
+        await replace_voice_waiting(waiting, update, VOICE_FAILED_TEXT)
         return
     logger.info("Voice status=ok chars=%d", len(text))
     heard = text if len(text) <= 300 else text[:300] + "…"
-    await update.message.reply_text(f"🎙️ سمعتك: «{heard}»")
+    await replace_voice_waiting(waiting, update, f"🎙️ سمعتك: «{heard}»")
     await process_text(update, context, text)
 
 
@@ -2548,19 +2624,26 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         return
     document = update.message.document
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    waiting = None
     try:
         if document.file_size and document.file_size > MAX_UPLOAD_BYTES:
             await update.message.reply_text("حجم الملف كبير. الحد الأقصى حالياً 15 ميغابايت.")
             return
         mime_type = document.mime_type or mimetypes.guess_type(document.file_name or "")[0] or ""
+        filename = document.file_name or "uploaded_file"
+        audio_extensions = (".mp3", ".ogg", ".oga", ".opus", ".m4a", ".wav", ".flac", ".aac")
+        is_audio_document = mime_type.startswith("audio/") or filename.lower().endswith(audio_extensions)
+        if is_audio_document:
+            waiting = await send_voice_waiting(update)
         telegram_file = await context.bot.get_file(document.file_id)
         file_bytes = bytes(await telegram_file.download_as_bytearray())
         if len(file_bytes) > MAX_UPLOAD_BYTES:
-            await update.message.reply_text("حجم الملف أكبر من الحد المسموح حالياً (15 ميغابايت).")
+            if waiting is not None:
+                await replace_voice_waiting(waiting, update, VOICE_TOO_LARGE_TEXT)
+            else:
+                await update.message.reply_text("حجم الملف أكبر من الحد المسموح حالياً (15 ميغابايت).")
             return
-        filename = document.file_name or "uploaded_file"
-        audio_extensions = (".mp3", ".ogg", ".oga", ".opus", ".m4a", ".wav", ".flac", ".aac")
-        if mime_type.startswith("audio/") or filename.lower().endswith(audio_extensions):
+        if is_audio_document:
             # An MP3 (or similar) sent as a file is a voice note in spirit:
             # transcribe it instead of asking for a PDF conversion.
             try:
@@ -2571,12 +2654,14 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
                 )
             except TranscriptionError as error:
                 logger.warning("Voice status=document_transcription_failed reason=%s", error.status)
-                await update.message.reply_text(
-                    VOICE_QUOTA_TEXT if error.status == "quota" else VOICE_FAILED_TEXT
+                await replace_voice_waiting(
+                    waiting,
+                    update,
+                    VOICE_QUOTA_TEXT if error.status == "quota" else VOICE_FAILED_TEXT,
                 )
                 return
             heard = text if len(text) <= 300 else text[:300] + "…"
-            await update.message.reply_text(f"🎙️ سمعتك: «{heard}»")
+            await replace_voice_waiting(waiting, update, f"🎙️ سمعتك: «{heard}»")
             await process_text(update, context, text)
             return
         prompt = update.message.caption or f"حلّل الملف المرفق باسم {filename}، ولخّص محتواه وأجب عن الأسئلة المهمة."
@@ -2626,7 +2711,10 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
         )
     except Exception:
         logger.warning("Reply status=document_failed")
-        await update.message.reply_text("ما قدرت أقرأ الملف حالياً. تأكد من نوعه وحجمه ثم جرّب مرة ثانية.")
+        if waiting is not None:
+            await replace_voice_waiting(waiting, update, VOICE_FAILED_TEXT)
+        else:
+            await update.message.reply_text("ما قدرت أقرأ الملف حالياً. تأكد من نوعه وحجمه ثم جرّب مرة ثانية.")
 
 
 
