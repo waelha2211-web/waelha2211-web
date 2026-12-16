@@ -212,13 +212,28 @@ GEMINI_TRANSCRIPTION_TOTAL_TIMEOUT_SECONDS = min(
     ),
 )
 GEMINI_TRANSCRIPTION_ATTEMPT_TIMEOUT_SECONDS = positive_seconds(
-    "GEMINI_TRANSCRIPTION_ATTEMPT_TIMEOUT_SECONDS", 45
+    "GEMINI_TRANSCRIPTION_ATTEMPT_TIMEOUT_SECONDS", 80
 )
 GEMINI_TRANSCRIPTION_BACKUP_TIMEOUT_SECONDS = positive_seconds(
     "GEMINI_TRANSCRIPTION_BACKUP_TIMEOUT_SECONDS", 30
 )
-GEMINI_TRANSCRIPTION_FLASH_ATTEMPTS = 3
-GEMINI_TRANSCRIPTION_RETRY_DELAYS = (3.0, 8.0)
+# One long Flash attempt, plus a single retry only when the first fails
+# fast with a transient error. On 2026-12-16 Flash needed more than 45s
+# for a one-second voice note (504 DEADLINE_EXCEEDED twice at 44s/42s):
+# cutting a slow transcription and restarting it just burns the budget,
+# so the first attempt gets most of the total cap up front.
+GEMINI_TRANSCRIPTION_FLASH_ATTEMPTS = 2
+GEMINI_TRANSCRIPTION_RETRY_DELAYS = (3.0,)
+# Gemini rejects manually set deadlines under 10s outright (400
+# INVALID_ARGUMENT, seen 2026-12-16 when the backup model was sent with
+# a 1s budget). Never send a request with less than this much time; if
+# the remaining budget is smaller, skip the attempt and log it instead.
+GEMINI_TRANSCRIPTION_MIN_ATTEMPT_SECONDS = 15.0
+# A Flash failure is only worth one retry when it came back fast with a
+# transient status. A 504/timeout means the model is simply slow today;
+# repeating the same request inside the same budget cannot help.
+GEMINI_TRANSCRIPTION_FAST_RETRYABLE = {429, 500, 502, 503, "network"}
+GEMINI_TRANSCRIPTION_FAST_RETRY_MAX_LATENCY_SECONDS = 15.0
 GEMINI_TRANSCRIPTION_PROMPT = (
     "فرّغ هذا التسجيل الصوتي العربي حرفياً كما قيل تماماً، "
     "وأعد النص المفرّغ فقط دون أي شرح أو مقدمة أو علامات اقتباس."
@@ -2503,12 +2518,13 @@ def gemini_transcription_timeouts():
     return total, attempt, backup
 
 
-# Transient provider states worth retrying the same Flash model for: a 503
-# under load usually clears within seconds, which is exactly what the
-# 2026-12-16 log showed (Flash 503 after 6s, then the heavy model hung).
-GEMINI_TRANSCRIPTION_RETRYABLE = {
-    429, 500, 502, 503, 504, "timeout", "network", "stalled", "incomplete",
-}
+# Transient provider states worth one fast retry of the same Flash model:
+# a 503 under load usually clears within seconds, which is exactly what
+# the 2026-12-16 log showed (Flash 503 after 6s, then the heavy model
+# hung). 504/timeout are deliberately absent: later that day Flash
+# answered 504 DEADLINE_EXCEEDED after ~44s twice, and restarting a slow
+# transcription inside the same ~90s budget only wastes it.
+GEMINI_TRANSCRIPTION_RETRYABLE = GEMINI_TRANSCRIPTION_FAST_RETRYABLE
 
 
 def gemini_transcription_config(timeout_seconds):
@@ -2591,6 +2607,23 @@ async def call_gemini_generate_content(client, model, contents, config):
     raise RuntimeError("Gemini client exposes no generate_content")
 
 
+def gemini_transcription_format_rejection(detail):
+    """True only when a 400 actually complains about the audio format.
+
+    The ogg/opus relabel retry is for a wrong mime label. On 2026-12-16
+    a 400 about a too-short manually set deadline was also retried with
+    the other label, repeating a request that could never succeed; a
+    deadline/budget complaint must not trigger the relabel.
+    """
+    text = (detail or "").lower()
+    if "deadline" in text or "too short" in text:
+        return False
+    return any(
+        marker in text
+        for marker in ("mime", "format", "unsupported", "codec", "audio")
+    )
+
+
 async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=None):
     """Transcribe via Gemini generate_content; raises TranscriptionError.
 
@@ -2606,15 +2639,24 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
     thinking/temperature config carried over from chat) and the mime
     label follows the actual codec: Telegram voice is Opus in OGG, so
     it is sent as audio/opus (documented as supported), with the other
-    ogg/opus label retried immediately on a 400. That same day the
-    first generate_content version (audio/ogg label plus chat thinking
+    ogg/opus label retried immediately only on a 400 that actually
+    complains about the audio format. That same day the first
+    generate_content version (audio/ogg label plus chat thinking
     config) was rejected instantly with 400 at both models and the log
     hid the error text, so failures now log the full provider message.
 
-    Strategy: retry the fast Flash model up to 3 times with growing
-    backoff on transient errors (45s per attempt), then the heavy model
-    once as a short last resort (30s max, kept because the path changed;
-    it never gets minutes again), all inside a ~90s total cap.
+    Strategy: ONE long Flash attempt first (80s of the ~90s total cap),
+    because later on 2026-12-16 Flash needed more than 45s for a
+    one-second voice note and answered 504 DEADLINE_EXCEEDED twice
+    (44s, then 42s); cutting a slow transcription at 45s and restarting
+    it just burned the whole budget. A single Flash retry happens only
+    when the first attempt fails FAST with a transient error (503/429
+    within seconds); a 504/timeout is never retried the same way. The
+    heavy model remains a short last resort, but no request is ever
+    sent with under 15s of budget: Gemini rejects deadlines under 10s
+    with 400 (seen that day when the backup got a 1s budget and the
+    mime retry repeated the same doomed request), so an attempt that
+    cannot be given 15s is skipped and logged instead.
     """
     if client is None:
         logger.warning("Voice gemini_fallback status=not_configured api=generate_content")
@@ -2625,143 +2667,162 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
     total_seconds, attempt_seconds, backup_seconds = gemini_transcription_timeouts()
     deadline = time.monotonic() + total_seconds
     mime_candidates = gemini_transcription_mime_candidates(audio_bytes, mime_type)
-    mime_index = 0
-    media_mime = mime_candidates[0]
-    # (model, attempt number, planned timeout, is_backup)
-    plan = [
-        (flash, number, attempt_seconds, False)
-        for number in range(1, GEMINI_TRANSCRIPTION_FLASH_ATTEMPTS + 1)
-    ]
-    if backup:
-        plan.append((backup, 1, backup_seconds, True))
-    last_error = None
-    last_empty = False
-    index = 0
-    while index < len(plan):
-        model, attempt, planned_timeout, is_backup = plan[index]
-        index += 1
-        remaining = deadline - time.monotonic()
-        if remaining <= 1:
-            logger.warning(
-                "Voice gemini_fallback status=budget_exhausted api=generate_content model=%s",
-                model,
-            )
-            break
-        timeout_seconds = min(planned_timeout, remaining)
-        logger.info(
-            "Voice gemini_fallback status=attempt api=generate_content model=%s "
-            "attempt=%d/%d timeout_s=%.0f mime=%s bytes=%d",
-            model, attempt,
-            1 if is_backup else GEMINI_TRANSCRIPTION_FLASH_ATTEMPTS,
-            timeout_seconds, media_mime, len(audio_bytes),
-        )
-        started = time.monotonic()
-        text = ""
-        error = None
-        try:
-            contents = [
-                GEMINI_TRANSCRIPTION_PROMPT,
-                types.Part.from_bytes(data=audio_bytes, mime_type=media_mime),
-            ]
-            result = await asyncio.wait_for(
-                call_gemini_generate_content(
-                    client,
-                    model,
-                    contents,
-                    gemini_transcription_config(timeout_seconds),
-                ),
-                timeout=timeout_seconds,
-            )
-            try:
-                raw_text = result.text
-            except Exception:
-                raw_text = ""
-            text = clean_transcript(raw_text or extract_response_text(result))
-        except Exception as caught:
-            error = caught
-        latency_ms = (time.monotonic() - started) * 1000
-        if error is None and text:
+    state = {"mime_index": 0, "last_error": None, "last_empty": False}
+
+    def remaining():
+        return deadline - time.monotonic()
+
+    async def run_attempt(model, attempt, attempts_total, planned_timeout, is_backup):
+        """One model attempt (plus a format-400 mime relabel).
+
+        Returns (text, status, latency_seconds); text is "" on failure,
+        status is "ok"/"empty"/the provider error status.
+        """
+        while True:
+            budget = remaining()
+            if budget < GEMINI_TRANSCRIPTION_MIN_ATTEMPT_SECONDS:
+                logger.warning(
+                    "Voice gemini_fallback status=attempt_skipped_budget "
+                    "api=generate_content model=%s attempt=%d remaining_s=%.0f "
+                    "min_s=%.0f",
+                    model, attempt, max(budget, 0),
+                    GEMINI_TRANSCRIPTION_MIN_ATTEMPT_SECONDS,
+                )
+                return "", "budget", 0.0
+            timeout_seconds = min(planned_timeout, budget)
+            media_mime = mime_candidates[state["mime_index"]]
             logger.info(
-                "Voice gemini_fallback status=ok api=generate_content model=%s "
-                "attempt=%d mime=%s chars=%d latency_ms=%d",
-                model, attempt, media_mime, len(text), latency_ms,
+                "Voice gemini_fallback status=attempt api=generate_content model=%s "
+                "attempt=%d/%d timeout_s=%.0f mime=%s bytes=%d",
+                model, attempt, attempts_total,
+                timeout_seconds, media_mime, len(audio_bytes),
             )
-            return text
-        if error is None:
-            last_empty = True
-            status = "empty"
-            logger.warning(
-                "Voice gemini_fallback status=empty api=generate_content model=%s "
-                "attempt=%d latency_ms=%d",
-                model, attempt, latency_ms,
-            )
-        else:
-            last_error = error
-            last_empty = False
+            started = time.monotonic()
+            text = ""
+            error = None
+            try:
+                contents = [
+                    GEMINI_TRANSCRIPTION_PROMPT,
+                    types.Part.from_bytes(data=audio_bytes, mime_type=media_mime),
+                ]
+                result = await asyncio.wait_for(
+                    call_gemini_generate_content(
+                        client,
+                        model,
+                        contents,
+                        gemini_transcription_config(timeout_seconds),
+                    ),
+                    timeout=timeout_seconds,
+                )
+                try:
+                    raw_text = result.text
+                except Exception:
+                    raw_text = ""
+                text = clean_transcript(raw_text or extract_response_text(result))
+            except Exception as caught:
+                error = caught
+            latency = time.monotonic() - started
+            latency_ms = latency * 1000
+            if error is None and text:
+                logger.info(
+                    "Voice gemini_fallback status=ok api=generate_content model=%s "
+                    "attempt=%d mime=%s chars=%d latency_ms=%d",
+                    model, attempt, media_mime, len(text), latency_ms,
+                )
+                return text, "ok", latency
+            if error is None:
+                state["last_empty"] = True
+                logger.warning(
+                    "Voice gemini_fallback status=empty api=generate_content model=%s "
+                    "attempt=%d latency_ms=%d",
+                    model, attempt, latency_ms,
+                )
+                return "", "empty", latency
+            state["last_error"] = error
+            state["last_empty"] = False
             status = provider_error_status(error)
+            detail = gemini_error_detail(error)
             logger.warning(
                 "Voice gemini_fallback status=failed api=generate_content model=%s "
                 "attempt=%d mime=%s error=%s latency_ms=%d detail=%s",
-                model, attempt, media_mime, status, latency_ms,
-                gemini_error_detail(error),
+                model, attempt, media_mime, status, latency_ms, detail,
             )
-        if (
-            error is not None
-            and status == 400
-            and mime_index + 1 < len(mime_candidates)
-        ):
-            # Rejected instantly: the mime label is the prime suspect
-            # (Opus labelled ogg or vice versa). Retry the same model
-            # and attempt at once with the other documented label; this
-            # does not consume a Flash retry or add backoff.
-            mime_index += 1
-            media_mime = mime_candidates[mime_index]
-            logger.warning(
-                "Voice gemini_fallback status=mime_retry api=generate_content "
-                "model=%s attempt=%d mime=%s",
-                model, attempt, media_mime,
-            )
-            index -= 1
-            continue
-        if is_backup:
-            break
-        retryable = error is None or status in GEMINI_TRANSCRIPTION_RETRYABLE
-        next_is_flash_retry = index < len(plan) and not plan[index][3]
-        if not retryable or not next_is_flash_retry:
-            # Non-transient Flash failure (or retries exhausted): go
-            # straight to the short heavy-model last resort, if any,
-            # skipping any Flash attempts still left in the plan.
-            if backup:
-                plan = plan[:index] + [plan[-1]]
+            if (
+                status == 400
+                and state["mime_index"] + 1 < len(mime_candidates)
+                and gemini_transcription_format_rejection(detail)
+            ):
+                # A genuine format rejection: the mime label is wrong
+                # (Opus labelled ogg or vice versa). Retry the same
+                # model and attempt at once with the other documented
+                # label; this does not consume the Flash retry. A 400
+                # about the deadline itself must never land here.
+                state["mime_index"] += 1
+                logger.warning(
+                    "Voice gemini_fallback status=mime_retry api=generate_content "
+                    "model=%s attempt=%d mime=%s",
+                    model, attempt, mime_candidates[state["mime_index"]],
+                )
                 continue
-            break
-        delay = GEMINI_TRANSCRIPTION_RETRY_DELAYS[
-            min(attempt - 1, len(GEMINI_TRANSCRIPTION_RETRY_DELAYS) - 1)
-        ]
-        remaining = deadline - time.monotonic()
-        if remaining <= delay + 2:
-            # Not enough budget for another Flash try plus a useful
-            # attempt; preserve what is left for the backup model.
+            return "", status, latency
+
+    # Flash: one long attempt, one retry only on a fast transient failure.
+    text, status, latency = await run_attempt(
+        flash, 1, GEMINI_TRANSCRIPTION_FLASH_ATTEMPTS, attempt_seconds, False
+    )
+    if text:
+        return text
+    fast_transient = (
+        status in GEMINI_TRANSCRIPTION_FAST_RETRYABLE
+        and latency <= GEMINI_TRANSCRIPTION_FAST_RETRY_MAX_LATENCY_SECONDS
+    ) or status == "empty"
+    if fast_transient and status != "budget":
+        delay = GEMINI_TRANSCRIPTION_RETRY_DELAYS[0]
+        if remaining() >= delay + GEMINI_TRANSCRIPTION_MIN_ATTEMPT_SECONDS:
+            logger.info(
+                "Voice gemini_fallback status=retry api=generate_content model=%s "
+                "attempt=%d delay_s=%.0f",
+                flash, 2, delay,
+            )
+            await asyncio.sleep(delay)
+            text, status, latency = await run_attempt(
+                flash, 2, GEMINI_TRANSCRIPTION_FLASH_ATTEMPTS,
+                attempt_seconds, False,
+            )
+            if text:
+                return text
+        else:
             logger.warning(
                 "Voice gemini_fallback status=retry_skipped_budget "
-                "api=generate_content model=%s",
-                model,
+                "api=generate_content model=%s remaining_s=%.0f",
+                flash, max(remaining(), 0),
             )
-            if backup:
-                # Jump directly to the backup entry in the plan.
-                plan = plan[:index] + [plan[-1]]
-                continue
-            break
-        logger.info(
-            "Voice gemini_fallback status=retry api=generate_content model=%s "
-            "attempt=%d delay_s=%.0f",
-            model, attempt + 1, delay,
+    elif status in (504, "timeout", "stalled", "incomplete"):
+        # Slow-model failure: restarting inside this budget cannot help.
+        logger.warning(
+            "Voice gemini_fallback status=retry_skipped_slow "
+            "api=generate_content model=%s error=%s latency_ms=%d",
+            flash, status, latency * 1000,
         )
-        await asyncio.sleep(delay)
-    if last_empty and last_error is None:
-        raise TranscriptionError("empty_transcript")
-    raise TranscriptionError("transcription_failed") from last_error
 
+    # Heavy model: short last resort, only with a usable budget.
+    if backup:
+        if remaining() >= GEMINI_TRANSCRIPTION_MIN_ATTEMPT_SECONDS:
+            text, status, latency = await run_attempt(
+                backup, 1, 1, backup_seconds, True
+            )
+            if text:
+                return text
+        else:
+            logger.warning(
+                "Voice gemini_fallback status=backup_skipped_budget "
+                "api=generate_content model=%s remaining_s=%.0f min_s=%.0f",
+                backup, max(remaining(), 0),
+                GEMINI_TRANSCRIPTION_MIN_ATTEMPT_SECONDS,
+            )
+    if state["last_empty"] and state["last_error"] is None:
+        raise TranscriptionError("empty_transcript")
+    raise TranscriptionError("transcription_failed") from state["last_error"]
 
 async def transcribe_audio_bytes(audio_bytes, mime_type="audio/ogg", client=None, gemini_client=None):
     """Cloudflare Whisper first, Gemini fallback on quota/absence/failure."""
