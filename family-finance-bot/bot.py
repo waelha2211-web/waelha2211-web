@@ -1,5 +1,7 @@
 """بوت مصاريف العائلة 💰 — وائل وزوجته، ليرة سورية ودولار."""
-import os, csv, io
+import os, csv, io, logging
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("family-finance-bot")
 from datetime import time
 from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, KeyboardButton,
                     BotCommand, BotCommandScopeChat)
@@ -137,9 +139,20 @@ async def got_category(update, ctx):
     await q.edit_message_text("📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
     return NOTE
 async def got_note(update, ctx):
-    tx = ctx.user_data.pop("tx")
+    tx = ctx.user_data.get("tx")
+    if not tx:
+        await update.message.reply_text("انقطعت الخطوة، بلّش من جديد من الأزرار 👇", reply_markup=MENU)
+        return ConversationHandler.END
     note = "" if update.message.text.strip() == "-" else update.message.text.strip()
-    await save_and_confirm(update, ctx, tx["kind"], tx["amount"], tx["currency"], tx["category"], note)
+    try:
+        await save_and_confirm(update, ctx, tx["kind"], tx["amount"], tx["currency"], tx["category"], note)
+    except Exception:
+        log.exception("فشل حفظ الحركة (تصنيف %s)", tx.get("category"))
+        await update.message.reply_text(
+            "⚠️ ما قدرت سجّل الحركة هالمرة، يمكن انقطع الاتصال لحظة.\n"
+            "ابعت الملاحظة مرة تانية حتى عيد المحاولة، أو /cancel للإلغاء.")
+        return NOTE
+    ctx.user_data.pop("tx", None)
     return ConversationHandler.END
 async def start_reset(update, ctx):
     for k in ("tx", "wallet", "rec", "goal", "voice_edit", "pending_voice"):
@@ -172,7 +185,12 @@ async def save_and_confirm(update, ctx, kind, amount, currency, category, note):
             try:
                 await ctx.bot.send_message(uid, f"🔔 {person(update)} سجّل {icon}: {shown} {category}" + (f" — {note}" if note else ""))
             except Exception: pass
-    # تنبيه الميزانية
+    # تنبيه الميزانية (فشله ما لازم يكسّر تأكيد تسجّل أصلاً)
+    try:
+        await _budget_alert(update, kind)
+    except Exception:
+        log.exception("فشل فحص تنبيه الميزانية بعد حفظ الحركة")
+async def _budget_alert(update, kind):
     if kind == "expense":
         budget = float(db.get_setting("monthly_budget", "0") or 0)
         if budget:
@@ -573,38 +591,48 @@ async def wallet_cat(update, ctx):
     await q.edit_message_text("📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
     return W_NOTE
 async def wallet_note(update, ctx):
-    w = ctx.user_data.pop("wallet", None)
+    w = ctx.user_data.get("wallet")
     if not w:
         await update.message.reply_text("انقطعت الخطوة، بلّش من جديد من الأزرار 👇",
             reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU)
         return ConversationHandler.END
-    note = "" if update.message.text.strip() == "-" else update.message.text.strip()
-    amount, category = w["amount"], w["category"]
-    menu = DAUGHTER_MENU if is_daughter(update) else MENU
-    if w["mode"] == "topup":
-        tx_id = db.add("expense", amount, "SYP", f"👧 مصروف {DAUGHTER_NAME}", note, person(update), update.effective_user.id)
-        db.wallet_add("credit", amount, category, note, person(update), update.effective_user.id, tx_id=tx_id)
-        await update.message.reply_text(
-            f"✅ عطيت {DAUGHTER_NAME} {fmt_syp(amount)} — تسجّل مصروف عائلة وانضاف لمحفظتها\n"
-            f"👛 صار رصيدها: {fmt_syp(db.wallet_balance())}", reply_markup=MENU)
-        for uid in ALLOWED:
-            if uid != update.effective_user.id:
-                try: await ctx.bot.send_message(uid, f"🔔 {person(update)} عطى {DAUGHTER_NAME} مصروف {fmt_syp(amount)}" + (f" — {note}" if note else ""))
-                except Exception: pass
-        if DAUGHTER_ID:
-            try: await ctx.bot.send_message(DAUGHTER_ID, f"🎉 وصلك مصروف {fmt_syp(amount)} من {person(update)}! صار رصيدك {fmt_syp(db.wallet_balance())}")
-            except Exception: pass
-    else:
-        db.wallet_add("debit", amount, category, note, person(update), update.effective_user.id)
-        bal = db.wallet_balance()
-        warn = "\n⚠️ صار الرصيد بالسالب، يعني صرفت أكتر من مصروفها!" if bal < 0 else ""
-        await update.message.reply_text(
-            f"✅ تسجّل صرف {fmt_syp(amount)} {category}" + (f" — {note}" if note else "") +
-            f"\n👛 باقي مع {DAUGHTER_NAME}: {fmt_syp(bal)}{warn}", reply_markup=menu)
-        if is_daughter(update):
+    try:
+        note = "" if update.message.text.strip() == "-" else update.message.text.strip()
+        amount, category = w["amount"], w["category"]
+        menu = DAUGHTER_MENU if is_daughter(update) else MENU
+        if w["mode"] == "topup":
+            # إعادة المحاولة بعد فشل جزئي ما لازم تكرر مصروف العائلة
+            tx_id = w.get("tx_id") or db.add("expense", amount, "SYP", f"👧 مصروف {DAUGHTER_NAME}", note, person(update), update.effective_user.id)
+            w["tx_id"] = tx_id
+            db.wallet_add("credit", amount, category, note, person(update), update.effective_user.id, tx_id=tx_id)
+            await update.message.reply_text(
+                f"✅ عطيت {DAUGHTER_NAME} {fmt_syp(amount)} — تسجّل مصروف عائلة وانضاف لمحفظتها\n"
+                f"👛 صار رصيدها: {fmt_syp(db.wallet_balance())}", reply_markup=MENU)
             for uid in ALLOWED:
-                try: await ctx.bot.send_message(uid, f"💸 {DAUGHTER_NAME} صرفت {fmt_syp(amount)} {category}" + (f" — {note}" if note else "") + f"\n👛 باقي معها: {fmt_syp(bal)}")
+                if uid != update.effective_user.id:
+                    try: await ctx.bot.send_message(uid, f"🔔 {person(update)} عطى {DAUGHTER_NAME} مصروف {fmt_syp(amount)}" + (f" — {note}" if note else ""))
+                    except Exception: pass
+            if DAUGHTER_ID:
+                try: await ctx.bot.send_message(DAUGHTER_ID, f"🎉 وصلك مصروف {fmt_syp(amount)} من {person(update)}! صار رصيدك {fmt_syp(db.wallet_balance())}")
                 except Exception: pass
+        else:
+            db.wallet_add("debit", amount, category, note, person(update), update.effective_user.id)
+            bal = db.wallet_balance()
+            warn = "\n⚠️ صار الرصيد بالسالب، يعني صرفت أكتر من مصروفها!" if bal < 0 else ""
+            await update.message.reply_text(
+                f"✅ تسجّل صرف {fmt_syp(amount)} {category}" + (f" — {note}" if note else "") +
+                f"\n👛 باقي مع {DAUGHTER_NAME}: {fmt_syp(bal)}{warn}", reply_markup=menu)
+            if is_daughter(update):
+                for uid in ALLOWED:
+                    try: await ctx.bot.send_message(uid, f"💸 {DAUGHTER_NAME} صرفت {fmt_syp(amount)} {category}" + (f" — {note}" if note else "") + f"\n👛 باقي معها: {fmt_syp(bal)}")
+                    except Exception: pass
+    except Exception:
+        log.exception("فشل حفظ حركة المحفظة")
+        await update.message.reply_text(
+            "⚠️ ما قدرت سجّل الحركة هالمرة، يمكن انقطع الاتصال لحظة.\n"
+            "ابعت الملاحظة مرة تانية حتى عيد المحاولة، أو /cancel للإلغاء.")
+        return W_NOTE
+    ctx.user_data.pop("wallet", None)
     return ConversationHandler.END
 async def wallet_cb(update, ctx):
     q = update.callback_query
@@ -1081,8 +1109,17 @@ async def setup_commands(app):
             ], scope=BotCommandScopeChat(DAUGHTER_ID))
         except Exception:
             pass
+async def on_error(update, ctx):
+    log.exception("خطأ غير متوقع بمعالج تحديث", exc_info=ctx.error)
+    try:
+        if update is not None and getattr(update, "effective_message", None):
+            await update.effective_message.reply_text(
+                "⚠️ صار خطأ مفاجئ عندي وما كملت العملية. جرّب مرة تانية، أو /cancel وبلّش من جديد 👇")
+    except Exception:
+        pass
 def main():
     app = Application.builder().token(os.environ["BOT_TOKEN"]).post_init(setup_commands).build()
+    app.add_error_handler(on_error)
     conv = ConversationHandler(
         entry_points=[MessageHandler(filters.Regex("^➕ دخل$"), lambda u, c: begin_add(u, c, "income")),
                       MessageHandler(filters.Regex("^➖ مصروف$"), lambda u, c: begin_add(u, c, "expense"))],
