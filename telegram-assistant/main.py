@@ -202,6 +202,10 @@ IMAGE_USAGE_TEXT = "اكتب وصف الصورة بعد الأمر، مثال: /
 # finds it must not be able to publish into the owner's repository.
 SITE_GITHUB_TOKEN_ENV = "GITHUB_SITES_TOKEN"
 SITE_GITHUB_REPO_ENV = "GITHUB_SITES_REPO"
+# Optional public base URL for published sites, e.g. a custom subdomain
+# (https://sites.kharbashat.cv) bound to the sites repository in GitHub
+# Pages. Unset keeps the default github.io address.
+SITE_BASE_URL_ENV = "GITHUB_SITES_BASE_URL"
 SITE_ALLOWED_IDS_ENV = "SITE_ALLOWED_TELEGRAM_IDS"
 SITE_DEFAULT_REPO = "waelha2211-web/assistant-sites"
 SITE_BUILD_TIMEOUT_SECONDS = positive_seconds("SITE_BUILD_TIMEOUT_SECONDS", 240)
@@ -3115,6 +3119,9 @@ class SitePublishError(Exception):
 
 
 def site_public_url(owner, repo, slug):
+    base_url = os.getenv(SITE_BASE_URL_ENV, "").strip().rstrip("/")
+    if re.fullmatch(r"https?://[^\s/]+(?:/[^\s]*)?", base_url):
+        return f"{base_url}/{slug}/"
     if repo.lower() == f"{owner.lower()}.github.io":
         return f"https://{owner}.github.io/{slug}/"
     return f"https://{owner}.github.io/{repo}/{slug}/"
