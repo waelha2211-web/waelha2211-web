@@ -423,7 +423,11 @@ MEMORY_EXTRACTION_DELAY_SECONDS = non_negative_seconds("MEMORY_EXTRACTION_DELAY_
 MEMORY_SKIP_IF_REPLY_SLOWER_THAN_SECONDS = positive_seconds("MEMORY_SKIP_IF_REPLY_SLOWER_THAN_SECONDS", 10)
 MEMORY_PROVIDER_ORDER = os.getenv("MEMORY_PROVIDER_ORDER", "").strip()
 PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
-DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq"
+# NVIDIA sits last in the configured order on purpose: short fast-routed
+# messages keep their current path, while heavy messages and site building
+# explicitly promote it to first (see routed_providers/generate_site_html).
+# Without NVIDIA_API_KEY it is skipped entirely and nothing changes.
+DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,nvidia"
 RATE_LIMIT_ANSWER_TEXT = (
     "وصلنا مؤقتاً لحدّ الطلبات أو الحصة المجانية عند مزوّدي الذكاء الاصطناعي. "
     "جرّب بعد شوي؛ ما في داعي تعيد إرسال الملف إذا كنت أرسلته."
@@ -594,6 +598,13 @@ def build_provider_plan(environ=None):
         "groq": (
             read("GROQ_API_KEY"), "https://api.groq.com/openai/v1",
             configured_models(read, "GROQ_MODELS", "GROQ_MODEL", "openai/gpt-oss-120b"),
+        ),
+        "nvidia": (
+            read("NVIDIA_API_KEY"), "https://integrate.api.nvidia.com/v1",
+            configured_models(
+                read, "NVIDIA_MODELS", "NVIDIA_MODEL",
+                "nvidia/nemotron-3-ultra-550b-a55b",
+            ),
         ),
     }
     seen = set()
@@ -778,19 +789,39 @@ def is_fast_route_message(prompt, media_items=None):
     return not any(marker in lowered for marker in HEAVY_MESSAGE_MARKERS)
 
 
+def is_heavy_message(prompt):
+    """True when a message is long or complex enough for the strong provider."""
+    text = (prompt or "").strip()
+    if not text:
+        return False
+    threshold = FAST_ROUTE_MAX_CHARS if FAST_ROUTE_MAX_CHARS > 0 else 280
+    if len(text) > threshold or text.count("\n") > 3:
+        return True
+    lowered = text.lower()
+    return any(marker in lowered for marker in HEAVY_MESSAGE_MARKERS)
+
+
 def routed_providers(providers, prompt, media_items=None, allow_fast_route=True):
     """Provider order for one message.
 
     Short everyday messages try the fast provider first and then fall back
     through the rest of the configured order unchanged, so a fast-provider
-    failure still lands on Gemini. Everything else keeps the configured
-    order exactly as before. When the quota guard has spent the fast
-    provider's text budget (allow_fast_route=False), a short message keeps
-    the normal order instead, with the fast provider demoted behind the
-    first provider if it was configured first -- it stays available as a
-    fallback, it just stops going first.
+    failure still lands on Gemini. Long/complex text messages promote
+    NVIDIA (when configured) to first: a strong free model that spends no
+    Cloudflare quota, with the rest of the order as fallback. Media keeps
+    the configured order (attachments are Gemini-only anyway). When the
+    quota guard has spent the fast provider's text budget
+    (allow_fast_route=False), a short message keeps the normal order
+    instead, with the fast provider demoted behind the first provider if
+    it was configured first -- it stays available as a fallback, it just
+    stops going first.
     """
     providers = list(providers)
+    if not media_items and is_heavy_message(prompt):
+        nvidia = next((p for p in providers if p.name == "nvidia"), None)
+        if nvidia is not None and providers and providers[0] is not nvidia:
+            return [nvidia] + [p for p in providers if p is not nvidia], False
+        return providers, False
     if not is_fast_route_message(prompt, media_items):
         return providers, False
     fast = next((p for p in providers if p.name == FAST_ROUTE_PROVIDER), None)
@@ -879,6 +910,11 @@ def openai_options(provider, model):
         return {"extra_body": {"chat_template_kwargs": {"reasoning_effort": "low"}}}
     if provider.name == "groq" and model == "openai/gpt-oss-120b":
         return {"extra_body": {"reasoning_effort": "low", "reasoning_format": "hidden"}}
+    if provider.name == "nvidia":
+        # Nemotron's visible thinking would pollute the reply (and slow the
+        # first token); the stream reader already drops reasoning deltas,
+        # this stops the model spending output on them at all.
+        return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
     return {}
 
 
@@ -2899,6 +2935,8 @@ SITE_SYSTEM_INSTRUCTION = (
 async def generate_site_html(providers, description, existing_html=None, on_retry=None):
     """One complete HTML page from the normal providers.
 
+    NVIDIA goes first when configured: a strong free model that spends no
+    Cloudflare quota and is not under the same pressure as Gemini.
     Cloudflare goes last: a long page would spend a large share of the
     shared daily Workers AI quota that voice and images depend on. Every
     configured provider is included (IFM/Groq join automatically when
@@ -2908,9 +2946,11 @@ async def generate_site_html(providers, description, existing_html=None, on_retr
     first-text/stall/request timeout than chat replies: composing a page
     legitimately takes longer than 25s of silence.
     """
-    ordered = [p for p in providers if p.name != "cloudflare"] + [
-        p for p in providers if p.name == "cloudflare"
-    ]
+    ordered = (
+        [p for p in providers if p.name == "nvidia"]
+        + [p for p in providers if p.name not in ("nvidia", "cloudflare")]
+        + [p for p in providers if p.name == "cloudflare"]
+    )
     if existing_html:
         prompt = (
             "عدّل صفحة الموقع الحالية التالية بحسب الطلب، وأعد الصفحة "
