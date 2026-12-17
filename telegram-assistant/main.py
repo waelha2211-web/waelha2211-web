@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import hashlib
+import html as html_module
 import io
 import json
 import logging
@@ -2951,6 +2952,90 @@ async def generate_site_html(providers, description, existing_html=None, on_retr
                     pass
             await asyncio.sleep(delay)
 
+
+# Guaranteed local fallback: building a site must not be hostage to
+# provider pressure. When every provider fails after retries, a carefully
+# designed Arabic RTL template is filled from the user's own description
+# and published through the same GitHub path. It invents nothing: sections
+# the user named get honest placeholder text that a later "عدّل موقع..."
+# (or rebuilding the same request when providers recover) can replace.
+SITE_FALLBACK_SECTIONS = (
+    (("الأصناف", "اصناف", "المنتجات", "منتجات", "القائمة", "قائمة"),
+     "الأصناف", "تُعرض الأصناف هنا. أرسل أسماءها بأمر تعديل الموقع وسأضيفها كما هي."),
+    (("الخدمات", "خدمات"), "الخدمات",
+     "تُعرض الخدمات هنا. أرسل تفاصيلها بأمر تعديل الموقع وسأضيفها كما هي."),
+    (("ساعات الدوام", "أوقات الدوام", "اوقات الدوام", "ساعات العمل", "أوقات العمل"),
+     "ساعات الدوام", "تُضاف ساعات الدوام هنا عند تزويدنا بها."),
+    (("الأسعار", "اسعار", "أسعار"), "الأسعار",
+     "تُضاف الأسعار هنا عند تزويدنا بها، دون أي أرقام تقديرية."),
+    (("العنوان", "الموقع الجغرافي", "مكاننا"), "العنوان",
+     "يُضاف العنوان هنا عند تزويدنا به."),
+    (("التواصل", "اتصل", "الهاتف", "واتساب", "رقم"), "تواصل معنا",
+     "تُضاف وسائل التواصل هنا عند تزويدنا بها."),
+    (("الحجز", "حجز", "المواعيد"), "الحجز",
+     "تُضاف طريقة الحجز هنا عند تزويدنا بها."),
+    (("المعرض", "صور", "الصور"), "المعرض",
+     "تُعرض الصور هنا عند تزويدنا بها."),
+    (("من نحن", "عنّا", "عنا", "قصتنا"), "من نحن",
+     "تُكتب نبذة تعريفية هنا من كلمات صاحب الموقع."),
+)
+
+
+def _fallback_title(description):
+    text = " ".join((description or "").split()).strip(" .،")
+    # The subject usually precedes "فيه/فيها/يتضمن/مع" section clauses.
+    text = re.split(r"\s+(?:فيه|فيها|يتضمن|تتضمن|يشمل|تشمل|مع)\s+", text)[0]
+    return (text[:70].strip(" .،") or "موقع جديد")
+
+
+def build_fallback_site_html(description):
+    """A complete, honest Arabic RTL page built locally, no providers."""
+    title = _fallback_title(description)
+    desc = " ".join((description or "").split()).strip()
+    sections = []
+    for keywords, heading, body in SITE_FALLBACK_SECTIONS:
+        if any(word in desc for word in keywords):
+            sections.append((heading, body))
+    if not sections:
+        sections = [
+            ("عن الموقع", "صفحة أولى جاهزة للتطوير بالمحتوى الذي يزوّدنا به صاحب الموقع."),
+            ("ماذا نقدّم", "تُعرض التفاصيل هنا عند تزويدنا بها."),
+            ("تواصل معنا", "تُضاف وسائل التواصل هنا عند تزويدنا بها."),
+        ]
+    esc = html_module.escape
+    cards = "\n".join(
+        f'<section class="card"><h2>{esc(h)}</h2><p>{esc(b)}</p></section>'
+        for h, b in sections
+    )
+    page = f"""<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(title)}</title>
+<meta name="description" content="{esc(desc[:150])}">
+<style>
+*{{box-sizing:border-box}}body{{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Tahoma,Arial,sans-serif;background:#0b1226;color:#f5efe0;line-height:1.9}}
+.hero{{padding:56px 20px 40px;text-align:center;background:radial-gradient(ellipse at top,#1d2c52,#0b1226 70%);border-bottom:2px solid #c9a227}}
+.hero .moon{{font-size:40px}}.hero h1{{margin:10px 0 6px;font-size:clamp(28px,7vw,44px);color:#e8c766}}
+.hero p{{margin:0 auto;max-width:620px;color:#cfd6ea}}
+main{{max-width:820px;margin:0 auto;padding:28px 18px 10px;display:grid;gap:18px}}
+.card{{background:#131d3a;border:1px solid #2a3a66;border-radius:18px;padding:22px}}
+.card h2{{margin:0 0 8px;color:#e8c766;font-size:22px}}.card p{{margin:0;color:#e6e2d4}}
+footer{{text-align:center;padding:26px 18px 40px;color:#93a0c2;font-size:14px}}
+</style>
+</head>
+<body>
+<header class="hero"><div class="moon">🌙</div><h1>{esc(title)}</h1><p>{esc(desc)}</p></header>
+<main>
+{cards}
+</main>
+<footer>صفحة أولى بُنيت بقالب احتياطي، وقابلة للتعديل والتطوير في أي وقت.</footer>
+</body>
+</html>"""
+    return sanitize_site_html(page, description)
+
+
 def sanitize_site_html(raw, description=""):
     """Make model HTML safe and self-contained, or raise ValueError.
 
@@ -3188,18 +3273,37 @@ async def handle_site_request(update, context, request):
                 f"الصفحة ({attempt + 1})… لا تعيد إرسال الطلب."
             )
 
-        html = await generate_site_html(
-            providers, description, existing_html, on_retry=_site_retry
-        )
+        used_fallback = False
+        try:
+            html = await generate_site_html(
+                providers, description, existing_html, on_retry=_site_retry
+            )
+        except (NoProvidersAvailable, ValueError):
+            if action != "build":
+                raise
+            # Providers are all pressured (or returned unusable HTML):
+            # publish the guaranteed local template instead of failing.
+            # Edits keep the old page untouched rather than overwriting
+            # it with a template.
+            logger.warning("Site status=fallback_template slug=%s", slug)
+            html = build_fallback_site_html(description)
+            used_fallback = True
         try:
             await waiting.edit_text("🌐 جهزت الصفحة، عم انشرها على GitHub Pages…")
         except Exception:
             pass
         url = await publish_site_to_github(slug, html)
+        fallback_note = (
+            "\n\nملاحظة: مزوّدو الذكاء مضغوطون حالياً، فبنيت الصفحة "
+            "بالقالب الاحتياطي حتى لا يتوقف شغلك. لاحقاً أعد نفس طلب "
+            "البناء لتوليدها بالذكاء، أو عدّلها مباشرة."
+            if used_fallback else ""
+        )
         await message.reply_text(
             f"✅ {'نشرت' if action == 'build' else 'حدّثت'} موقعك يا بطل:\n{url}\n\n"
             "الرابط ممكن يحتاج دقيقة حتى يفتح أول مرة. "
             f"ولأي تعديل لاحقاً اكتب: عدّل موقع {slug}: وصف التعديل"
+            f"{fallback_note}"
         )
     except NoProvidersAvailable:
         logger.warning("Site status=providers_busy slug=%s", slug)
