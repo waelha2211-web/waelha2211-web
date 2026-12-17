@@ -423,11 +423,15 @@ MEMORY_EXTRACTION_DELAY_SECONDS = non_negative_seconds("MEMORY_EXTRACTION_DELAY_
 MEMORY_SKIP_IF_REPLY_SLOWER_THAN_SECONDS = positive_seconds("MEMORY_SKIP_IF_REPLY_SLOWER_THAN_SECONDS", 10)
 MEMORY_PROVIDER_ORDER = os.getenv("MEMORY_PROVIDER_ORDER", "").strip()
 PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
-# NVIDIA sits last in the configured order on purpose: short fast-routed
-# messages keep their current path, while heavy messages and site building
-# explicitly promote it to first (see routed_providers/generate_site_html).
-# Without NVIDIA_API_KEY it is skipped entirely and nothing changes.
-DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,nvidia"
+# The strong Nemotron providers sit last in the configured order on
+# purpose: short fast-routed messages keep their current path, while heavy
+# messages and site building explicitly promote them to first (see
+# routed_providers/generate_site_html). Direct NVIDIA wins over OpenRouter
+# when both keys exist (same model, no free-tier training warning); either
+# one alone takes the strong slot. Without their keys both are skipped
+# entirely and nothing changes.
+STRONG_PROVIDER_NAMES = ("nvidia", "openrouter")
+DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,nvidia,openrouter"
 RATE_LIMIT_ANSWER_TEXT = (
     "وصلنا مؤقتاً لحدّ الطلبات أو الحصة المجانية عند مزوّدي الذكاء الاصطناعي. "
     "جرّب بعد شوي؛ ما في داعي تعيد إرسال الملف إذا كنت أرسلته."
@@ -604,6 +608,13 @@ def build_provider_plan(environ=None):
             configured_models(
                 read, "NVIDIA_MODELS", "NVIDIA_MODEL",
                 "nvidia/nemotron-3-ultra-550b-a55b",
+            ),
+        ),
+        "openrouter": (
+            read("OPENROUTER_API_KEY"), "https://openrouter.ai/api/v1",
+            configured_models(
+                read, "OPENROUTER_MODELS", "OPENROUTER_MODEL",
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
             ),
         ),
     }
@@ -801,14 +812,25 @@ def is_heavy_message(prompt):
     return any(marker in lowered for marker in HEAVY_MESSAGE_MARKERS)
 
 
+def strong_providers_first(providers):
+    """Nemotron providers first, direct NVIDIA ahead of OpenRouter."""
+    strong = [
+        next((p for p in providers if p.name == name), None)
+        for name in STRONG_PROVIDER_NAMES
+    ]
+    strong = [p for p in strong if p is not None]
+    return strong + [p for p in providers if p not in strong]
+
+
 def routed_providers(providers, prompt, media_items=None, allow_fast_route=True):
     """Provider order for one message.
 
     Short everyday messages try the fast provider first and then fall back
     through the rest of the configured order unchanged, so a fast-provider
-    failure still lands on Gemini. Long/complex text messages promote
-    NVIDIA (when configured) to first: a strong free model that spends no
-    Cloudflare quota, with the rest of the order as fallback. Media keeps
+    failure still lands on Gemini. Long/complex text messages promote the
+    Nemotron providers (when configured, direct NVIDIA ahead of
+    OpenRouter) to first: a strong free model that spends no Cloudflare
+    quota, with the rest of the order as fallback. Media keeps
     the configured order (attachments are Gemini-only anyway). When the
     quota guard has spent the fast provider's text budget
     (allow_fast_route=False), a short message keeps the normal order
@@ -818,10 +840,7 @@ def routed_providers(providers, prompt, media_items=None, allow_fast_route=True)
     """
     providers = list(providers)
     if not media_items and is_heavy_message(prompt):
-        nvidia = next((p for p in providers if p.name == "nvidia"), None)
-        if nvidia is not None and providers and providers[0] is not nvidia:
-            return [nvidia] + [p for p in providers if p is not nvidia], False
-        return providers, False
+        return strong_providers_first(providers), False
     if not is_fast_route_message(prompt, media_items):
         return providers, False
     fast = next((p for p in providers if p.name == FAST_ROUTE_PROVIDER), None)
@@ -915,6 +934,10 @@ def openai_options(provider, model):
         # first token); the stream reader already drops reasoning deltas,
         # this stops the model spending output on them at all.
         return {"extra_body": {"chat_template_kwargs": {"enable_thinking": False}}}
+    if provider.name == "openrouter":
+        # Same Nemotron model via OpenRouter: keep reasoning out of the
+        # visible reply; the stream reader drops reasoning deltas anyway.
+        return {"extra_body": {"reasoning": {"exclude": True}}}
     return {}
 
 
@@ -2935,8 +2958,9 @@ SITE_SYSTEM_INSTRUCTION = (
 async def generate_site_html(providers, description, existing_html=None, on_retry=None):
     """One complete HTML page from the normal providers.
 
-    NVIDIA goes first when configured: a strong free model that spends no
-    Cloudflare quota and is not under the same pressure as Gemini.
+    The Nemotron providers go first when configured (direct NVIDIA ahead
+    of OpenRouter): a strong free model that spends no Cloudflare quota
+    and is not under the same pressure as Gemini.
     Cloudflare goes last: a long page would spend a large share of the
     shared daily Workers AI quota that voice and images depend on. Every
     configured provider is included (IFM/Groq join automatically when
@@ -2946,9 +2970,10 @@ async def generate_site_html(providers, description, existing_html=None, on_retr
     first-text/stall/request timeout than chat replies: composing a page
     legitimately takes longer than 25s of silence.
     """
+    rest = [p for p in providers if p.name not in STRONG_PROVIDER_NAMES + ("cloudflare",)]
     ordered = (
-        [p for p in providers if p.name == "nvidia"]
-        + [p for p in providers if p.name not in ("nvidia", "cloudflare")]
+        strong_providers_first([p for p in providers if p.name in STRONG_PROVIDER_NAMES])
+        + rest
         + [p for p in providers if p.name == "cloudflare"]
     )
     if existing_html:
