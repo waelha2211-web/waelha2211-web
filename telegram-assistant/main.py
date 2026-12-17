@@ -191,6 +191,44 @@ IMAGE_NOT_CONFIGURED_TEXT = (
 )
 IMAGE_FAILED_TEXT = "ما قدرت ولّد الصورة هالمرة. جرّب وصفاً ثانياً أو أعد المحاولة بعد شوي."
 IMAGE_USAGE_TEXT = "اكتب وصف الصورة بعد الأمر، مثال: /image غروب فوق دمشق القديمة"
+# Site building (phase 3, 2026-12-17): "ابني موقع عن كذا" or /site generates
+# one Arabic RTL page with the normal providers and publishes it to a
+# dedicated GitHub Pages repository, one folder per site. It needs a
+# fine-grained GitHub token limited to that repository only, put in the
+# Render environment by the owner; without it the bot explains the one-time
+# setup instead of failing. Publishing is restricted to an allow-list of
+# Telegram user ids: the bot itself has no allow-list, and a stranger who
+# finds it must not be able to publish into the owner's repository.
+SITE_GITHUB_TOKEN_ENV = "GITHUB_SITES_TOKEN"
+SITE_GITHUB_REPO_ENV = "GITHUB_SITES_REPO"
+SITE_ALLOWED_IDS_ENV = "SITE_ALLOWED_TELEGRAM_IDS"
+SITE_DEFAULT_REPO = "waelha2211-web/assistant-sites"
+SITE_BUILD_TIMEOUT_SECONDS = positive_seconds("SITE_BUILD_TIMEOUT_SECONDS", 240)
+SITE_MAX_HTML_BYTES = positive_int("SITE_MAX_HTML_BYTES", 300_000)
+SITE_USAGE_TEXT = (
+    "اكتب وصف الموقع بعد الأمر، مثال: /site موقع لمحل حلويات شامية "
+    "فيه الأصناف وساعات الدوام. أو اكتب بالمحادثة: ابني موقع عن كذا."
+)
+SITE_NOT_CONFIGURED_TEXT = (
+    "بناء المواقع لسا ما تفعّل عندي، لأنه يحتاج إعداداً مرة واحدة: "
+    "مستودع GitHub Pages مخصص للمواقع، وتوكن GitHub محدوداً عليه فقط، "
+    "وقائمة حسابات تيليغرام مسموح لها بالنشر، وكلها تنحط بمتغيرات "
+    "البيئة على Render. بس تجهز، قلي «ابني موقع عن كذا» وبنشره فوراً."
+)
+SITE_NOT_ALLOWED_TEXT = (
+    "بناء المواقع ونشرها متاح فقط لحسابات محددة من صاحب البوت. "
+    "إذا كنت صاحب البوت، ابعت /myid وحط رقمك بمتغير "
+    "SITE_ALLOWED_TELEGRAM_IDS على Render."
+)
+SITE_FAILED_TEXT = (
+    "ما قدرت أكمّل بناء الموقع هالمرة. جرّب مرة تانية بعد شوي، "
+    "وإذا تكرر الفشل تأكد من إعدادات GitHub على Render."
+)
+SITE_PUBLISH_FAILED_TEXT = (
+    "ولّدت الصفحة بس ما قدرت أنشرها على GitHub. تأكد أن المستودع موجود، "
+    "وأن التوكن صالح ومحدود عليه بصلاحية Contents للقراءة والكتابة، "
+    "وأن GitHub Pages مفعّل عليه من فرع main."
+)
 # Voice notes are transcribed on the same Cloudflare account (Whisper), then
 # treated exactly like a typed message: fast routing, memory and even image
 # keywords all apply, so "صوّر غروب دمشق" spoken aloud generates a picture.
@@ -2318,6 +2356,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "/language - اختيار اللهجة أو الفصحى\n"
             "/settings - عرض إعداداتك\n"
             "/image وصف - توليد صورة (أو ابدأ رسالتك بـ: صوّر / ارسم / ولّد صورة)\n"
+            "/site وصف - بناء موقع ونشره (أو: ابني موقع عن كذا)\n"
             "وفيك تبعت رسالة صوتية، بسمعها وبجاوبك عليها 🎙️\n"
             "/memory_pause - إيقاف التعلم التلقائي\n"
             "/memory_resume - استئناف التعلم التلقائي\n"
@@ -2733,8 +2772,402 @@ async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await handle_image_request(update, context, " ".join(context.args or []))
 
 
+# A message is a site request only when it *starts* with an explicit build
+# verb aimed at a website, so ordinary conversation about websites
+# ("كيف ابني موقع؟") never publishes anything by accident. Editing names
+# the site folder the bot reported when it published ("عدّل موقع site-abc:").
+SITE_BUILD_PATTERN = re.compile(
+    r"^(?:ابني(?:لي)?|اعمل(?:ي|لي)?|عملّ?ي|اصنع(?:لي)?|صمّ?م(?:لي)?"
+    r"|أنشئ|انشئ|بدّ?ي|ممكن\s+(?:تبني(?:لي)?|تعمل(?:ي|لي)?|تصمّ?م(?:لي)?))"
+    r"\s+(?:لي\s+)?(?:موقع(?:اً|ا)?|صفحة)(?:\s+ويب)?\s*[:：\-]?\s*(.+?)\s*[؟?]?$",
+    re.DOTALL,
+)
+SITE_EDIT_PATTERN = re.compile(
+    r"^(?:عدّ?ل|غيّ?ر|حدّ?ث)\s+(?:لي\s+)?(?:موقع|صفحة)\s+"
+    r"([A-Za-z0-9][A-Za-z0-9_-]{1,60})\s*[:：\-]\s*(.+?)\s*[؟?]?$",
+    re.DOTALL,
+)
+SITE_SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9-]{1,60}$")
+
+
+def parse_site_request(text):
+    """("build", description) / ("edit", slug, instruction) / None."""
+    cleaned = (text or "").strip()
+    match = SITE_EDIT_PATTERN.match(cleaned)
+    if match:
+        slug = match.group(1).strip().lower()
+        instruction = match.group(2).strip()
+        if SITE_SLUG_PATTERN.fullmatch(slug) and instruction:
+            return ("edit", slug, instruction)
+        return None
+    match = SITE_BUILD_PATTERN.match(cleaned)
+    if match:
+        description = match.group(1).strip()
+        # Drop a leading "عن/لـ" so the description reads naturally.
+        description = re.sub(r"^(?:عن|حول)\s+", "", description).strip()
+        if description:
+            return ("build", description)
+    return None
+
+
+def site_slug_for(description):
+    """Stable folder name for a site description.
+
+    Latin words in the description become the slug; a purely Arabic
+    description gets a short stable hash, so rebuilding the same request
+    updates the same folder instead of scattering copies. The bot reports
+    the slug with the link, and edits address the site by it.
+    """
+    latin = re.findall(r"[a-z0-9]+", (description or "").lower())
+    latin = [word for word in latin if len(word) > 1][:5]
+    if latin:
+        slug = "-".join(latin)[:60].strip("-")
+        if SITE_SLUG_PATTERN.fullmatch(slug):
+            return slug
+    digest = hashlib.sha256(
+        " ".join((description or "").split()).encode("utf-8")
+    ).hexdigest()[:8]
+    return f"site-{digest}"
+
+
+def site_github_config():
+    """(token, owner, repo) from the environment; token None if unset."""
+    token = os.getenv(SITE_GITHUB_TOKEN_ENV, "").strip()
+    repo_full = os.getenv(SITE_GITHUB_REPO_ENV, "").strip() or SITE_DEFAULT_REPO
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo_full):
+        return None, None, None
+    owner, repo = repo_full.split("/", 1)
+    return (token or None), owner, repo
+
+
+def site_builder_allowed(user_id):
+    allowed = {
+        item.strip()
+        for item in os.getenv(SITE_ALLOWED_IDS_ENV, "").split(",")
+        if item.strip()
+    }
+    return bool(allowed) and str(user_id) in allowed
+
+
+SITE_SYSTEM_INSTRUCTION = (
+    "أنت مصمم مواقع محترف. مهمتك الوحيدة: إخراج صفحة HTML واحدة كاملة "
+    "وجاهزة للنشر. أعد كود HTML فقط، دون أي شرح أو مقدمة أو أسوار كود. "
+    "الصفحة بالعربية RTL (lang=ar وdir=rtl)، موبايل أولاً، CSS مضمّناً "
+    "داخل <style> فقط، دون أي مكتبات أو خطوط أو صور أو روابط خارجية "
+    "ودون أي JavaScript. هوية بصرية جميلة ومتناسقة، عناوين واضحة، "
+    "أقسام منظمة، ومساحات مريحة. المحتوى من وصف المستخدم فقط: لا تخترع "
+    "أسماء أشخاص أو شركات أو أرقام هواتف أو أسعاراً أو شهادات أو عناوين؛ "
+    "حيث ينقص تفصيل اكتب نصاً عاماً صادقاً أو اتركه. الحجم الكلي أقل "
+    "من 60 ألف حرف."
+)
+
+
+async def generate_site_html(providers, description, existing_html=None):
+    """One complete HTML page from the normal providers.
+
+    Cloudflare goes last: a long page would spend a large share of the
+    shared daily Workers AI quota that voice and images depend on.
+    """
+    ordered = [p for p in providers if p.name != "cloudflare"] + [
+        p for p in providers if p.name == "cloudflare"
+    ]
+    if existing_html:
+        prompt = (
+            "عدّل صفحة الموقع الحالية التالية بحسب الطلب، وأعد الصفحة "
+            "كاملة بعد التعديل مع الحفاظ على هويتها ومحتواها غير "
+            f"المقصود بالتعديل.\n\nالطلب: {description}\n\n"
+            f"الصفحة الحالية:\n{existing_html}"
+        )
+    else:
+        prompt = f"ابنِ موقعاً عن: {description}"
+    answer = await walk_providers(
+        ordered, ([], prompt, None), SITE_SYSTEM_INSTRUCTION,
+        deadline=time.monotonic() + SITE_BUILD_TIMEOUT_SECONDS,
+        first_text_timeout=60,
+    )
+    return sanitize_site_html(answer, description)
+
+
+def sanitize_site_html(raw, description=""):
+    """Make model HTML safe and self-contained, or raise ValueError.
+
+    Strips code fences, scripts and other active/external content, event
+    handlers and javascript: URLs, and guarantees a complete Arabic RTL
+    document within the size cap. Nothing external may load: the page
+    must work exactly as published, forever, with no third-party calls.
+    """
+    text = (raw or "").strip()
+    text = re.sub(r"^```(?:html)?\s*", "", text)
+    text = re.sub(r"\s*```$", "", text).strip()
+    start = text.lower().find("<!doctype")
+    if start < 0:
+        start = text.lower().find("<html")
+    if start > 0:
+        text = text[start:]
+    end = text.lower().rfind("</html>")
+    if end >= 0:
+        text = text[: end + len("</html>")]
+    if "<html" not in text.lower():
+        # A bare fragment: wrap it rather than publishing a broken page.
+        title = " ".join((description or "موقع جديد").split())[:60]
+        text = (
+            "<!DOCTYPE html>\n<html lang=\"ar\" dir=\"rtl\">\n<head>"
+            "<meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+            f"<title>{title}</title></head>\n<body>\n{text}\n</body>\n</html>"
+        )
+    # Active and external content never survives, whatever the model wrote.
+    text = re.sub(
+        r"<(script|iframe|object|embed|form|base|link|noscript)\b[^>]*>"
+        r"(?:.*?</\1\s*>)?",
+        "", text, flags=re.IGNORECASE | re.DOTALL,
+    )
+    text = re.sub(
+        r"<meta\b[^>]*http-equiv\s*=\s*[\"']?refresh[^>]*>",
+        "", text, flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r'''\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)''',
+        '', text, flags=re.IGNORECASE,
+    )
+    text = re.sub(
+        r'''\s(?:href|src|action|xlink:href)\s*=\s*("(?:javascript:|data:text/html|https?:)?//[^"]*"|'(?:javascript:|data:text/html|https?:)?//[^']*'|"javascript:[^"]*"|'javascript:[^']*')''',
+        '', text, flags=re.IGNORECASE,
+    )
+    text = re.sub(r"@import\b[^;]*;", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"url\(\s*[\"']?(?:https?:)?//[^)]*\)", "none", text, flags=re.IGNORECASE)
+    # Guarantee the document basics the prompt asked for.
+    if "<!doctype" not in text.lower():
+        text = "<!DOCTYPE html>\n" + text
+    text = re.sub(
+        r"<html\b[^>]*>", '<html lang="ar" dir="rtl">', text,
+        count=1, flags=re.IGNORECASE,
+    )
+    if "<meta charset" not in text.lower():
+        text = re.sub(r"(<head\b[^>]*>)", r'\1<meta charset="utf-8">', text, count=1, flags=re.IGNORECASE)
+    if "name=\"viewport\"" not in text.lower() and "name='viewport'" not in text.lower():
+        text = re.sub(
+            r"(<head\b[^>]*>)",
+            r'\1<meta name="viewport" content="width=device-width, initial-scale=1">',
+            text, count=1, flags=re.IGNORECASE,
+        )
+    if len(text.encode("utf-8")) > SITE_MAX_HTML_BYTES:
+        raise ValueError("site_html_too_large")
+    if "<body" not in text.lower() or len(text) < 200:
+        raise ValueError("site_html_incomplete")
+    return text
+
+
+class SitePublishError(Exception):
+    """Publishing failed; status is a short machine-readable reason."""
+
+    def __init__(self, status="publish_failed"):
+        self.status = status
+        super().__init__(status)
+
+
+def site_public_url(owner, repo, slug):
+    if repo.lower() == f"{owner.lower()}.github.io":
+        return f"https://{owner}.github.io/{slug}/"
+    return f"https://{owner}.github.io/{repo}/{slug}/"
+
+
+async def _github_sites_request(client, token, method, path, **kwargs):
+    return await client.request(
+        method, f"https://api.github.com{path}",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        **kwargs,
+    )
+
+
+async def fetch_existing_site_html(slug, client=None):
+    """Current published page for an edit, or None if it does not exist."""
+    token, owner, repo = site_github_config()
+    if not token:
+        raise SitePublishError("not_configured")
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=30)
+    try:
+        response = await _github_sites_request(
+            client, token, "GET",
+            f"/repos/{owner}/{repo}/contents/{slug}/index.html",
+        )
+        if response.status_code == 404:
+            return None
+        if response.status_code >= 400:
+            raise SitePublishError(f"github_{response.status_code}")
+        data = response.json()
+        return base64.b64decode(data["content"]).decode("utf-8", errors="replace")
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+async def publish_site_to_github(slug, html, client=None):
+    """Publish one page as {slug}/index.html; return its public URL.
+
+    The repository is expected to exist with Pages enabled (one-time
+    manual setup, because a fine-grained token limited to that repository
+    cannot create it). If it is missing and the token can create it, the
+    bot tries; Pages enabling is attempted best-effort and never blocks
+    the file publish. The token is read from the environment only and is
+    never logged.
+    """
+    if not SITE_SLUG_PATTERN.fullmatch(slug or ""):
+        raise SitePublishError("invalid_slug")
+    token, owner, repo = site_github_config()
+    if not token:
+        raise SitePublishError("not_configured")
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=60)
+    try:
+        response = await _github_sites_request(
+            client, token, "GET", f"/repos/{owner}/{repo}"
+        )
+        if response.status_code == 404:
+            created = await _github_sites_request(
+                client, token, "POST", "/user/repos",
+                json={
+                    "name": repo, "private": False, "auto_init": True,
+                    "description": "مواقع بناها المساعد الذكي",
+                },
+            )
+            if created.status_code >= 400:
+                raise SitePublishError("repo_missing")
+            response = created
+        elif response.status_code >= 400:
+            raise SitePublishError(f"github_{response.status_code}")
+        default_branch = (response.json() or {}).get("default_branch") or "main"
+        # Best effort: enable Pages from the default branch root. A token
+        # limited to Contents cannot do this; the owner enables it once
+        # manually, so failure here must not block publishing the file.
+        try:
+            pages = await _github_sites_request(
+                client, token, "GET", f"/repos/{owner}/{repo}/pages"
+            )
+            if pages.status_code == 404:
+                await _github_sites_request(
+                    client, token, "POST", f"/repos/{owner}/{repo}/pages",
+                    json={"source": {"branch": default_branch, "path": "/"}},
+                )
+        except Exception:
+            logger.warning("Site status=pages_enable_failed slug=%s", slug)
+        path = f"/repos/{owner}/{repo}/contents/{slug}/index.html"
+        existing = await _github_sites_request(client, token, "GET", path)
+        payload = {
+            "message": f"نشر موقع {slug} عبر المساعد الذكي",
+            "content": base64.b64encode(html.encode("utf-8")).decode("ascii"),
+            "branch": default_branch,
+        }
+        if existing.status_code == 200:
+            payload["sha"] = existing.json().get("sha")
+        elif existing.status_code != 404:
+            raise SitePublishError(f"github_{existing.status_code}")
+        put = await _github_sites_request(client, token, "PUT", path, json=payload)
+        if put.status_code >= 400:
+            raise SitePublishError(f"github_{put.status_code}")
+        logger.info("Site status=published slug=%s bytes=%d", slug, len(html.encode("utf-8")))
+        return site_public_url(owner, repo, slug)
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
+async def handle_site_request(update, context, request):
+    """Build or edit one site and publish it; progress is always shown."""
+    message = update.message
+    user = update.effective_user
+    if not message or not user or not update.effective_chat:
+        return
+    token, _, _ = site_github_config()
+    if not token:
+        await message.reply_text(SITE_NOT_CONFIGURED_TEXT)
+        return
+    if not site_builder_allowed(user.id):
+        await message.reply_text(SITE_NOT_ALLOWED_TEXT)
+        return
+    action = request[0]
+    if action == "edit":
+        _, slug, description = request
+    else:
+        description = request[1]
+        slug = site_slug_for(description)
+    waiting = await message.reply_text(
+        "🏗️ عم ابنيلك الموقع… توليد الصفحة ممكن ياخد دقيقة أو تنين."
+        if action == "build"
+        else f"🏗️ عم عدّل موقع {slug}… لحظات."
+    )
+    try:
+        await context.bot.send_chat_action(
+            chat_id=update.effective_chat.id, action="typing"
+        )
+        existing_html = None
+        if action == "edit":
+            existing_html = await fetch_existing_site_html(slug)
+            if existing_html is None:
+                await message.reply_text(
+                    f"ما لقيت موقعاً باسم {slug} منشوراً. تأكد من الاسم "
+                    "اللي بعتلك ياه مع الرابط، أو قلي «ابني موقع عن كذا» "
+                    "لإنشاء موقع جديد."
+                )
+                return
+        providers = context.application.bot_data["providers"]
+        html = await generate_site_html(providers, description, existing_html)
+        try:
+            await waiting.edit_text("🌐 جهزت الصفحة، عم انشرها على GitHub Pages…")
+        except Exception:
+            pass
+        url = await publish_site_to_github(slug, html)
+        await message.reply_text(
+            f"✅ {'نشرت' if action == 'build' else 'حدّثت'} موقعك يا بطل:\n{url}\n\n"
+            "الرابط ممكن يحتاج دقيقة حتى يفتح أول مرة. "
+            f"ولأي تعديل لاحقاً اكتب: عدّل موقع {slug}: وصف التعديل"
+        )
+    except SitePublishError as error:
+        logger.warning("Site status=publish_failed reason=%s slug=%s", error.status, slug)
+        await message.reply_text(
+            SITE_NOT_CONFIGURED_TEXT if error.status == "not_configured"
+            else SITE_PUBLISH_FAILED_TEXT
+        )
+    except Exception:
+        logger.warning("Site status=build_failed slug=%s", slug, exc_info=True)
+        await message.reply_text(SITE_FAILED_TEXT)
+    finally:
+        try:
+            await waiting.delete()
+        except Exception:
+            pass
+
+
+async def site_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not update.message:
+        return
+    description = " ".join(context.args or []).strip()
+    if not description:
+        await update.message.reply_text(SITE_USAGE_TEXT)
+        return
+    await handle_site_request(update, context, ("build", description))
+
+
+async def myid_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if update.message and update.effective_user:
+        await update.message.reply_text(
+            f"رقم حسابك على تيليغرام: {update.effective_user.id}"
+        )
+
+
 async def process_text(update, context, text):
     """One user text, typed or transcribed, through the normal reply path."""
+    site_request = parse_site_request(text)
+    if site_request is not None:
+        await handle_site_request(update, context, site_request)
+        return
     description = parse_image_request(text)
     if description is not None:
         await handle_image_request(update, context, description)
@@ -3422,10 +3855,13 @@ HELP_TEXT = (
     "أنا مساعدك الذكي 🤖 هيك بتقدر تستعملني:\n\n"
     "💬 محادثة: اكتب أي سؤال أو طلب وبجاوبك، وبتذكر سياق حديثنا.\n"
     "🎨 صور: اكتب «صوّر غروب دمشق» أو «بدي صورة قمر» أو /image ووصف قصير.\n"
+    "🌐 مواقع: اكتب «ابني موقع عن كذا» أو /site ووصف، بنشره برابط ثابت. "
+    "وللتعديل: «عدّل موقع الاسم: وصف التعديل».\n"
     "🎙️ صوت: ابعت رسالة صوتية أو دائرية أو ملف MP3، بفرّغه وبجاوبك عليه.\n"
     "🖼️ ابعت صورة مع سؤال وبحلّلها، وملفات PDF ونصية بلخّصها.\n\n"
     "الأوامر:\n"
     "/image وصف - توليد صورة\n"
+    "/site وصف - بناء موقع ونشره\n"
     "/memory - عرض ذاكرتك الشخصية\n"
     "/forget_memory - مسح ذاكرتك الشخصية\n"
     "/reset - مسح سياق المحادثة الحالية\n"
@@ -3441,6 +3877,8 @@ BOT_COMMANDS = [
     BotCommand("start", "بدء المحادثة"),
     BotCommand("help", "المساعدة والقدرات"),
     BotCommand("image", "توليد صورة من وصف قصير"),
+    BotCommand("site", "بناء موقع ونشره برابط ثابت"),
+    BotCommand("myid", "عرض رقم حسابك على تيليغرام"),
     BotCommand("memory", "عرض ذاكرتك الشخصية"),
     BotCommand("forget_memory", "مسح ذاكرتك الشخصية"),
     BotCommand("reset", "مسح سياق المحادثة"),
@@ -3562,6 +4000,8 @@ def main():
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("help", help_command))
     app.add_handler(CommandHandler("image", image_command))
+    app.add_handler(CommandHandler("site", site_command))
+    app.add_handler(CommandHandler("myid", myid_command))
     app.add_handler(CommandHandler("reset", reset))
     app.add_handler(CommandHandler("memory", show_memory))
     app.add_handler(CommandHandler("forget_memory", forget_memory))
