@@ -310,14 +310,42 @@ CLOUDFLARE_CHARS_PER_TOKEN = 2.0
 
 
 def is_quota_response(response):
-    """True when a Cloudflare response says the daily free quota is spent."""
-    if getattr(response, "status_code", None) == 429:
-        return True
+    """True only when Cloudflare says the daily free allocation is spent.
+
+    A bare 429 is not enough: Cloudflare also answers 429 for momentary
+    capacity ("Capacity temporarily exceeded, please try again"), and
+    calling that a spent quota both misleads the user and marks the whole
+    UTC day exhausted in the guard. The daily-allocation error carries
+    code 4006 (documented as 3036 in places) and names the allocation.
+    """
     try:
         body = (response.text or "").lower()
     except Exception:
         return False
-    return any(marker in body for marker in ("4006", "quota", "neuron", "daily limit", "free allocation"))
+    return any(
+        marker in body
+        for marker in (
+            "4006", "3036", "daily free allocation", "free allocation of",
+            "neurons, please upgrade", "daily limit",
+        )
+    )
+
+
+def log_cloudflare_media_failure(kind, response):
+    """One log line separating a spent quota from a transient 429/other.
+
+    Status and a short body excerpt only; the body is Cloudflare's error
+    JSON, never user content or credentials.
+    """
+    try:
+        body = " ".join((response.text or "").split())[:200]
+    except Exception:
+        body = ""
+    logger.warning(
+        "Cloudflare %s status=%s quota=%s body=%s",
+        kind, getattr(response, "status_code", None),
+        is_quota_response(response), body,
+    )
 # A provider that accepts the stream and then goes quiet must not hold the whole
 # reply budget. Every gap between fragments is capped by this value, including
 # the gap before the first one, and a longer gap ends that provider's stream.
@@ -1618,7 +1646,10 @@ def error_mentions_cloudflare_quota(error):
     text = str(error).lower()
     return any(
         marker in text
-        for marker in ("4006", "neuron", "daily limit", "free allocation", "quota")
+        for marker in (
+            "4006", "3036", "daily free allocation", "free allocation of",
+            "neurons, please upgrade", "daily limit",
+        )
     )
 
 
@@ -2561,6 +2592,8 @@ async def expand_image_prompt(description, client=None):
             headers={"Authorization": f"Bearer {token}"},
             json=payload,
         )
+        if response.status_code >= 400:
+            log_cloudflare_media_failure("image_prompt_expansion", response)
         if is_quota_response(response):
             mark_cloudflare_quota_exhausted("image_prompt_expansion")
             return description
@@ -2604,6 +2637,8 @@ async def generate_image_bytes(prompt, client=None):
             headers={"Authorization": f"Bearer {token}"},
             json={"prompt": prompt, "steps": 4},
         )
+        if response.status_code >= 400:
+            log_cloudflare_media_failure("image", response)
         if is_quota_response(response):
             mark_cloudflare_quota_exhausted("image")
             raise ImageGenerationError("quota")
@@ -2734,6 +2769,8 @@ async def transcribe_audio_cloudflare(audio_bytes, client=None, duration_seconds
             headers={"Authorization": f"Bearer {token}"},
             json=payload,
         )
+        if response.status_code >= 400:
+            log_cloudflare_media_failure("voice", response)
         if is_quota_response(response):
             mark_cloudflare_quota_exhausted("voice")
             raise TranscriptionError("quota")
