@@ -1296,14 +1296,14 @@ async def discard_message(telegram_message):
 
 async def send_long_reply(message, answer):
     for chunk in split_message_text(answer):
-        await update.message.reply_text(chunk)
+        await message.reply_text(chunk)
 
 
 async def stream_reply_to_telegram(message, providers, messages, system_instruction, deadline=None):
     """Reuse the placeholder for the answer, including terminal provider errors."""
     if deadline is None:
         deadline = time.monotonic() + REPLY_TIMEOUT_SECONDS
-    placeholder = await update.message.reply_text(STREAMING_PLACEHOLDER_TEXT)
+    placeholder = await message.reply_text(STREAMING_PLACEHOLDER_TEXT)
     state = {"buffer": "", "shown": "", "last_edit": 0.0, "edit_uncertain": False}
     # The placeholder keeps moving until the first token lands, so a slow provider
     # reads as work in progress instead of a stuck message.
@@ -1570,6 +1570,32 @@ def record_cloudflare_usage(category, neurons, now=None):
             return
         _ensure_cloudflare_usage_day(now)
         _cloudflare_usage[category] += float(neurons)
+        if (
+            CLOUDFLARE_DAILY_NEURONS > 0
+            and _cloudflare_usage_total() >= CLOUDFLARE_DAILY_NEURONS
+        ):
+            # This call just succeeded, so the daily allocation is not
+            # spent: a full counter here is the inflated "other" deficit
+            # from an earlier quota mark (e.g. a transient 429 read as
+            # exhaustion before that classification was narrowed). Undo
+            # only that inflation, down to just below the media-reserve
+            # line, so text routing recovers instead of staying demoted
+            # until UTC midnight. Real text/image/voice estimates stay.
+            ceiling = (
+                CLOUDFLARE_DAILY_NEURONS
+                - CLOUDFLARE_MEDIA_RESERVE_NEURONS
+                - 1
+            )
+            excess = _cloudflare_usage_total() - ceiling
+            if excess > 0 and _cloudflare_usage["other"] > 0:
+                _cloudflare_usage["other"] -= min(
+                    _cloudflare_usage["other"], excess
+                )
+                logger.warning(
+                    "Cloudflare quota status=recovered category=%s total=%.0f/%.0f",
+                    category, _cloudflare_usage_total(),
+                    CLOUDFLARE_DAILY_NEURONS,
+                )
         logger.info(
             "Cloudflare quota estimate category=%s neurons=%.0f text=%.0f"
             " image=%.0f voice=%.0f other=%.0f total=%.0f/%.0f",
@@ -2717,7 +2743,7 @@ async def process_text(update, context, text):
     try:
         await ask_providers(update, context, text)
     except Exception:
-        logger.warning("Reply status=text_failed")
+        logger.warning("Reply status=text_failed", exc_info=True)
         await update.message.reply_text(
             "صار خطأ أثناء التواصل مع Gemini أو قاعدة البيانات. "
             "تأكد من إعدادات الخدمة وحاول مرة تانية."
