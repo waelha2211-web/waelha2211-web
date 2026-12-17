@@ -30,18 +30,39 @@ class DB:
             path = self.url[len("sqlite:///"):]; self.url = ""
         self.pg = self.url.startswith(("postgres://","postgresql://"))
         if self.pg:
-            import psycopg
-            self.conn = psycopg.connect(self.url, autocommit=True)
+            self.conn = self._connect_pg()
         else:
             self.conn = sqlite3.connect(path, check_same_thread=False)
             self.conn.row_factory = sqlite3.Row
         self._init()
+    def _connect_pg(self):
+        import psycopg
+        # مهلة اتصال وkeepalive: Neon بيقفل الاتصالات الخاملة، وبدون هاد
+        # أول حفظ بعد خمول بيوقع بصمت وبيضيع تسجيل الحركة.
+        return psycopg.connect(self.url, autocommit=True, connect_timeout=10,
+                               keepalives=1, keepalives_idle=30,
+                               keepalives_interval=10, keepalives_count=3)
     def _q(self, sql):
         return sql.replace("?","%s") if self.pg else sql
     def execute(self, sql, args=()):
-        cur = self.conn.cursor()
-        cur.execute(self._q(sql), args)
-        return cur
+        try:
+            cur = self.conn.cursor()
+            cur.execute(self._q(sql), args)
+            return cur
+        except Exception as e:
+            if not self.pg:
+                raise
+            import psycopg
+            if not isinstance(e, (psycopg.OperationalError, psycopg.InterfaceError)):
+                raise
+            # الاتصال مات (خمول/Neon): منعيد الاتصال ومنعيد المحاولة مرة وحدة.
+            print("⚠️ انقطع اتصال قاعدة البيانات، عم عيد الاتصال والمحاولة")
+            try: self.conn.close()
+            except Exception: pass
+            self.conn = self._connect_pg()
+            cur = self.conn.cursor()
+            cur.execute(self._q(sql), args)
+            return cur
     def _init(self):
         idcol = "SERIAL PRIMARY KEY" if self.pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
         self.execute(f"""CREATE TABLE IF NOT EXISTS transactions(
