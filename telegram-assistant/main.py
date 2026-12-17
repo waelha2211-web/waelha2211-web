@@ -204,6 +204,17 @@ SITE_GITHUB_REPO_ENV = "GITHUB_SITES_REPO"
 SITE_ALLOWED_IDS_ENV = "SITE_ALLOWED_TELEGRAM_IDS"
 SITE_DEFAULT_REPO = "waelha2211-web/assistant-sites"
 SITE_BUILD_TIMEOUT_SECONDS = positive_seconds("SITE_BUILD_TIMEOUT_SECONDS", 240)
+# Per-provider budget for one site attempt. The general reply stall guard
+# (20-25s) cut Cloudflare off before its first fragment while it was still
+# composing a whole page (2026-12-17 log: stalled at 25s), so site
+# generation gets its own, longer first-text/stall/request timeout, still
+# bounded by the total SITE_BUILD_TIMEOUT_SECONDS deadline.
+SITE_PROVIDER_TIMEOUT_SECONDS = positive_seconds(
+    "SITE_PROVIDER_TIMEOUT_SECONDS", 90
+)
+# Transient provider pressure (503/429/timeout/stall) is retried with
+# backoff inside the same total deadline instead of failing the build.
+SITE_RETRY_DELAYS_SECONDS = (5, 15)
 SITE_MAX_HTML_BYTES = positive_int("SITE_MAX_HTML_BYTES", 300_000)
 SITE_USAGE_TEXT = (
     "اكتب وصف الموقع بعد الأمر، مثال: /site موقع لمحل حلويات شامية "
@@ -223,6 +234,11 @@ SITE_NOT_ALLOWED_TEXT = (
 SITE_FAILED_TEXT = (
     "ما قدرت أكمّل بناء الموقع هالمرة. جرّب مرة تانية بعد شوي، "
     "وإذا تكرر الفشل تأكد من إعدادات GitHub على Render."
+)
+SITE_PROVIDERS_BUSY_TEXT = (
+    "مزوّدو الذكاء الاصطناعي مضغوطين حالياً وما قدر أيٌّ منهم يولّد "
+    "الصفحة رغم إعادة المحاولة. إعدادات GitHub ما إلها علاقة بهالفشل؛ "
+    "جرّب مرة تانية بعد دقائق."
 )
 SITE_PUBLISH_FAILED_TEXT = (
     "ولّدت الصفحة بس ما قدرت أنشرها على GitHub. تأكد أن المستودع موجود، "
@@ -673,7 +689,11 @@ def gemini_generation_config():
     return {"thinking_config": {"thinking_level": level}}
 
 
-async def gemini_fragments(provider, model, messages, system_instruction):
+async def gemini_fragments(provider, model, messages, system_instruction, request_timeout=None):
+    http_timeout = (
+        None if request_timeout is None
+        else httpx.Timeout(request_timeout, connect=4)
+    )
     request = {
         "model": model,
         "input": build_conversation_turns(*budgeted_messages(provider.name, messages)),
@@ -686,12 +706,12 @@ async def gemini_fragments(provider, model, messages, system_instruction):
         emitted = False
         try:
             try:
-                stream = await create_gemini_interaction(client, stream=True, **request)
+                stream = await create_gemini_interaction(client, timeout=http_timeout, stream=True, **request)
             except Exception as error:
                 if "thinking" in str(error).lower() or "generation_config" in str(error).lower():
                     logger.warning("Gemini rejected thinking config; retrying without it")
                     request.pop("generation_config", None)
-                    stream = await create_gemini_interaction(client, stream=True, **request)
+                    stream = await create_gemini_interaction(client, timeout=http_timeout, stream=True, **request)
                 else:
                     raise
             if not hasattr(stream, "__aiter__"):
@@ -725,7 +745,7 @@ async def gemini_fragments(provider, model, messages, system_instruction):
                 raise
             provider.stream_disabled = True
             logger.info("Provider %s status=streaming_unsupported", provider.name)
-    result = await create_gemini_interaction(client, **request)
+    result = await create_gemini_interaction(client, timeout=http_timeout, **request)
     check_gemini_result(result)
     yield extract_response_text(result)
 
@@ -857,8 +877,15 @@ def openai_options(provider, model):
     return {}
 
 
-async def openai_fragments(provider, model, messages, system_instruction):
-    stream = await provider.client.chat.completions.create(
+async def openai_fragments(provider, model, messages, system_instruction, request_timeout=None):
+    client = provider.client
+    if request_timeout is not None and hasattr(client, "with_options"):
+        # The shared client timeout (30s) would kill a slow page generation
+        # between fragments; widen it for this request only.
+        client = client.with_options(
+            timeout=httpx.Timeout(request_timeout, connect=4)
+        )
+    stream = await client.chat.completions.create(
         model=model, messages=openai_messages(provider, messages, system_instruction),
         stream=True, **openai_options(provider, model),
     )
@@ -940,7 +967,7 @@ def log_model_stall(provider_name, model, silence_ms):
     )
 
 
-async def stream_reply(provider, messages, system_instruction, on_delta, *, deadline=None, first_text_timeout=None):
+async def stream_reply(provider, messages, system_instruction, on_delta, *, deadline=None, first_text_timeout=None, stall_timeout=None, request_timeout=None):
     """Yield visible fragments only. The optional callback streams them to Telegram."""
     if deadline is None:
         deadline = time.monotonic() + REPLY_TIMEOUT_SECONDS
@@ -952,9 +979,9 @@ async def stream_reply(provider, messages, system_instruction, on_delta, *, dead
     for index, model in enumerate(models):
         started = time.monotonic()
         fragments = (
-            gemini_fragments(provider, model, messages, system_instruction)
+            gemini_fragments(provider, model, messages, system_instruction, request_timeout)
             if provider.name == "gemini"
-            else openai_fragments(provider, model, messages, system_instruction)
+            else openai_fragments(provider, model, messages, system_instruction, request_timeout)
         )
         first_deadline = model_first_text_deadline(first_text_deadline, deadline, index, first_text_timeout)
         emitted = False
@@ -965,7 +992,7 @@ async def stream_reply(provider, messages, system_instruction, on_delta, *, dead
                     try:
                         fragment = await next_fragment(
                             fragments, deadline if emitted else first_deadline,
-                            STREAM_STALL_TIMEOUT_SECONDS,
+                            STREAM_STALL_TIMEOUT_SECONDS if stall_timeout is None else stall_timeout,
                         )
                     except StopAsyncIteration:
                         log_model_attempt(provider.name, model, "ok", started)
@@ -1045,7 +1072,7 @@ def log_prompt_size(provider_name, messages, system_instruction):
     )
 
 
-async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None, ignore_cooldown=False, first_text_timeout=None):
+async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None, ignore_cooldown=False, first_text_timeout=None, stall_timeout=None, request_timeout=None):
     """Try eligible providers in order. Never mix text from different providers."""
     statuses = []
     if deadline is None:
@@ -1081,6 +1108,7 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
                 stream = stream_reply(
                     provider, messages, system_instruction, on_delta,
                     deadline=deadline, first_text_timeout=budget,
+                    stall_timeout=stall_timeout, request_timeout=request_timeout,
                 )
                 async with aclosing(stream):
                     async for fragment in stream:
@@ -2857,16 +2885,23 @@ SITE_SYSTEM_INSTRUCTION = (
     "ودون أي JavaScript. هوية بصرية جميلة ومتناسقة، عناوين واضحة، "
     "أقسام منظمة، ومساحات مريحة. المحتوى من وصف المستخدم فقط: لا تخترع "
     "أسماء أشخاص أو شركات أو أرقام هواتف أو أسعاراً أو شهادات أو عناوين؛ "
-    "حيث ينقص تفصيل اكتب نصاً عاماً صادقاً أو اتركه. الحجم الكلي أقل "
-    "من 60 ألف حرف."
+    "حيث ينقص تفصيل اكتب نصاً عاماً صادقاً أو اتركه. صفحة خفيفة "
+    "ومختصرة: الحجم الكلي أقل من 18 ألف حرف، CSS مضغوطاً بلا تكرار، "
+    "وأقسام قليلة مركزة بدل صفحة طويلة."
 )
 
 
-async def generate_site_html(providers, description, existing_html=None):
+async def generate_site_html(providers, description, existing_html=None, on_retry=None):
     """One complete HTML page from the normal providers.
 
     Cloudflare goes last: a long page would spend a large share of the
-    shared daily Workers AI quota that voice and images depend on.
+    shared daily Workers AI quota that voice and images depend on. Every
+    configured provider is included (IFM/Groq join automatically when
+    their keys exist); with only Gemini + Cloudflare configured, transient
+    pressure on both must not end the build, so the whole walk is retried
+    with backoff inside the total deadline. Site attempts get a longer
+    first-text/stall/request timeout than chat replies: composing a page
+    legitimately takes longer than 25s of silence.
     """
     ordered = [p for p in providers if p.name != "cloudflare"] + [
         p for p in providers if p.name == "cloudflare"
@@ -2880,13 +2915,41 @@ async def generate_site_html(providers, description, existing_html=None):
         )
     else:
         prompt = f"ابنِ موقعاً عن: {description}"
-    answer = await walk_providers(
-        ordered, ([], prompt, None), SITE_SYSTEM_INSTRUCTION,
-        deadline=time.monotonic() + SITE_BUILD_TIMEOUT_SECONDS,
-        first_text_timeout=60,
-    )
-    return sanitize_site_html(answer, description)
-
+    deadline = time.monotonic() + SITE_BUILD_TIMEOUT_SECONDS
+    transient = (429, "timeout", "stalled", "network")
+    attempt = 0
+    while True:
+        try:
+            answer = await walk_providers(
+                ordered, ([], prompt, None), SITE_SYSTEM_INSTRUCTION,
+                deadline=deadline,
+                # A retry round must not be skipped because the failed
+                # round just cooled the providers down.
+                ignore_cooldown=attempt > 0,
+                first_text_timeout=60,
+                stall_timeout=SITE_PROVIDER_TIMEOUT_SECONDS,
+                request_timeout=SITE_PROVIDER_TIMEOUT_SECONDS,
+            )
+            return sanitize_site_html(answer, description)
+        except NoProvidersAvailable as error:
+            status = error.status
+            retryable = status in transient or is_server_error(status)
+            if not retryable or attempt >= len(SITE_RETRY_DELAYS_SECONDS):
+                raise
+            delay = SITE_RETRY_DELAYS_SECONDS[attempt]
+            attempt += 1
+            if time.monotonic() + delay >= deadline:
+                raise
+            logger.warning(
+                "Site status=provider_retry attempt=%d status=%s delay_s=%d",
+                attempt, status, delay,
+            )
+            if on_retry is not None:
+                try:
+                    await on_retry(attempt)
+                except Exception:
+                    pass
+            await asyncio.sleep(delay)
 
 def sanitize_site_html(raw, description=""):
     """Make model HTML safe and self-contained, or raise ValueError.
@@ -3118,7 +3181,16 @@ async def handle_site_request(update, context, request):
                 )
                 return
         providers = context.application.bot_data["providers"]
-        html = await generate_site_html(providers, description, existing_html)
+
+        async def _site_retry(attempt):
+            await waiting.edit_text(
+                "🏗️ مزوّدو الذكاء مضغوطين شوي، عم عيد محاولة توليد "
+                f"الصفحة ({attempt + 1})… لا تعيد إرسال الطلب."
+            )
+
+        html = await generate_site_html(
+            providers, description, existing_html, on_retry=_site_retry
+        )
         try:
             await waiting.edit_text("🌐 جهزت الصفحة، عم انشرها على GitHub Pages…")
         except Exception:
@@ -3129,6 +3201,9 @@ async def handle_site_request(update, context, request):
             "الرابط ممكن يحتاج دقيقة حتى يفتح أول مرة. "
             f"ولأي تعديل لاحقاً اكتب: عدّل موقع {slug}: وصف التعديل"
         )
+    except NoProvidersAvailable:
+        logger.warning("Site status=providers_busy slug=%s", slug)
+        await message.reply_text(SITE_PROVIDERS_BUSY_TEXT)
     except SitePublishError as error:
         logger.warning("Site status=publish_failed reason=%s slug=%s", error.status, slug)
         await message.reply_text(
