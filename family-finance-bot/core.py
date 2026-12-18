@@ -460,9 +460,72 @@ def missed_reports(current, last_sent):
     return out
 
 NUM_WORDS = {"ألف":1000,"الف":1000,"مليون":1000000}
+# خربطات تفريغ صوتي جرّبناها فعلياً: «مصروف» انسمت «مسروف» (2026-12-18)
+MISHEARD = {"مسروف":"مصروف","مصروق":"مصروف","سرفت":"صرفت"}
+def normalize_misheard(text):
+    for wrong, right in MISHEARD.items():
+        text = re.sub(r"(?<!\S)" + wrong + r"(?!\S)", right, text)
+    return text
+# أرقام منطوقة بالكلمات كما تُقال بسوريا: «مية وخمسين»، «ألف وخمسمية»
+WORD_NUMBERS = {
+    "واحد":1,"تنين":2,"اثنين":2,"اتنين":2,"تلاتة":3,"ثلاثة":3,"أربعة":4,"اربعة":4,
+    "خمسة":5,"ستة":6,"سبعة":7,"تمانية":8,"ثمانية":8,"تسعة":9,"عشرة":10,
+    "عشرين":20,"تلاتين":30,"ثلاثين":30,"أربعين":40,"اربعين":40,"خمسين":50,
+    "ستين":60,"سبعين":70,"تمانين":80,"ثمانين":80,"تسعين":90,
+    "مية":100,"ميا":100,"مئة":100,"مائه":100,"مائة":100,
+    "ميتين":200,"مئتين":200,"مائتين":200,
+    "تلاتمية":300,"ثلاثمئة":300,"ثلاثمائة":300,
+    "أربعمية":400,"اربعمية":400,"أربعمئة":400,"أربعمائة":400,
+    "خمسمية":500,"خمسمئة":500,"خمسمائة":500,
+    "ستمية":600,"ستمئة":600,"ستمائة":600,
+    "سبعمية":700,"سبعمئة":700,"سبعمائة":700,
+    "تمانمية":800,"ثمانمئة":800,"ثمانمائة":800,
+    "تسعمية":900,"تسعمئة":900,"تسعمائة":900,
+    "ألف":1000,"الف":1000,"ألفين":2000,"الفين":2000,"مليون":1000000,
+}
+_MULTIPLIERS = {"ألف":1000,"الف":1000,"آلاف":1000,"الاف":1000,"مليون":1000000}
+def _word_value(tokens):
+    """قيمة سلسلة كلمات رقمية: جمع بسيط، و«ألف/مليون» يضرب ما قبله."""
+    total, current = 0, 0
+    for tok in tokens:
+        if tok in _MULTIPLIERS:
+            current = (current or 1) * _MULTIPLIERS[tok]
+            total += current; current = 0
+        else:
+            current += WORD_NUMBERS[tok]
+    return total + current
+def extract_amount(text):
+    """يستخرج أول مبلغ (رقمي أو بالكلمات) ويرجع (amount, start, end) أو None."""
+    m = re.search(r"([\d][\d,]*(?:\.\d+)?)\s*(ألف|الف|مليون)?", text)
+    if m:
+        amount = float(m.group(1).replace(",", ""))
+        if m.group(2):
+            amount *= NUM_WORDS[m.group(2)]
+        return amount, m.start(), m.end()
+    tokens = [(t.group(0), t.start(), t.end()) for t in re.finditer(r"\S+", text)]
+    i = 0
+    while i < len(tokens):
+        word = tokens[i][0].strip("،,.-")
+        if word not in WORD_NUMBERS and word not in _MULTIPLIERS:
+            i += 1; continue
+        seq, j = [word], i
+        while j + 1 < len(tokens):
+            nxt = tokens[j + 1][0].strip("،,.-")
+            if nxt == "و" and j + 2 < len(tokens):
+                after = tokens[j + 2][0].strip("،,.-")
+                if after in WORD_NUMBERS or after in _MULTIPLIERS:
+                    seq.append(after); j += 2; continue
+                break
+            if nxt.startswith("و") and nxt[1:] in WORD_NUMBERS:
+                seq.append(nxt[1:]); j += 1; continue
+            if nxt in _MULTIPLIERS:  # «خمسة آلاف»
+                seq.append(nxt); j += 1; continue
+            break
+        return float(_word_value(seq)), tokens[i][1], tokens[j][2]
+    return None
 def parse_quick(text):
     """إدخال سريع بالليرة الجديدة: «مصروف 500 أكل خبز» / «دخل 100 دولار راتب» / «صرفت 200 مواصلات»"""
-    t = text.strip()
+    t = normalize_misheard(text.strip())
     kind = None
     for w in ("مصروف","صرفت","دفعت","اشتريت"):
         if t.startswith(w): kind="expense"; t=t[len(w):].strip(); break
@@ -470,13 +533,11 @@ def parse_quick(text):
         for w in ("دخل","قبضت","استلمت","راتب"):
             if t.startswith(w): kind="income"; t=t[len(w):].strip(); break
     if not kind: return None
-    m = re.search(r"([\d][\d,\.]*)\s*(ألف|الف|مليون)?", t)
-    if not m: return None
-    amount = float(m.group(1).replace(",",""))
-    if m.group(2): amount *= NUM_WORDS[m.group(2)]
+    found = extract_amount(t)
+    if not found: return None
+    amount, start, end = found
     currency = "USD" if ("دولار" in t or "$" in t) else "SYP"
-    rest = (t[:m.start()] + t[m.end():]).replace("دولار","").replace("$","")
-    for w in NUM_WORDS: rest = rest.replace(w,"")
+    rest = (t[:start] + t[end:]).replace("دولار","").replace("$","")
     rest = rest.strip(" -،")
     cats = EXPENSE_CATS if kind=="expense" else INCOME_CATS
     category = next((c for c in cats if c.split(" ",1)[1].split(" ")[0] in rest), None) or guess_category(rest)
@@ -529,7 +590,7 @@ def parse_multi(text, wallet=False):
     """عدة أسطر برسالة وحدة، كل سطر حركة: «صرفت\n١٠٠ مواصلات\n١٥٠ تصوير».
     الأرقام عربية أو إنجليزية. أول سطر ممكن يحدد النوع (صرفت/مصروف/دخل/قبضت).
     ترجع [(kind, amount, currency, category, note)] أو [] إذا ما في أسطر صالحة."""
-    t = text.translate(AR_DIGITS)
+    t = normalize_misheard(text.translate(AR_DIGITS))
     lines = [ln.strip(" -،") for ln in t.splitlines() if ln.strip()]
     if not lines:
         return []
@@ -546,18 +607,14 @@ def parse_multi(text, wallet=False):
     for ln in lines:
         if not ln:
             continue
-        m = re.search(r"([\d][\d,]*(?:\.\d+)?)\s*(ألف|الف|مليون)?", ln)
-        if not m:
+        found = extract_amount(ln)
+        if not found:
             continue
-        amount = float(m.group(1).replace(",", ""))
-        if m.group(2):
-            amount *= NUM_WORDS[m.group(2)]
+        amount, start, end = found
         if amount <= 0:
             continue
         currency = "USD" if ("دولار" in ln or "$" in ln) else "SYP"
-        rest = (ln[:m.start()] + ln[m.end():]).replace("دولار", "").replace("$", "")
-        for w in NUM_WORDS:
-            rest = rest.replace(w, "")
+        rest = (ln[:start] + ln[end:]).replace("دولار", "").replace("$", "")
         rest = rest.strip(" -،")
         # كلمات النوع الزائدة ما بتنحط بالملاحظة
         for w in ("صرفت", "مصروف", "دفعت", "اشتريت", "دخل", "قبضت", "استلمت"):
