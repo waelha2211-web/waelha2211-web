@@ -8,7 +8,7 @@ from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, Keyboar
 from telegram import InlineKeyboardButton as _IKB
 from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
                           ConversationHandler, ContextTypes, filters)
-from core import DB, report, parse_quick, parse_multi, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, AR_DIGITS, AR_NAMES, ar_name, fmt_syp, fmt_usd, TZ, now
+from core import DB, report, parse_quick, parse_multi, extract_amount, normalize_misheard, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, AR_DIGITS, AR_NAMES, ar_name, fmt_syp, fmt_usd, TZ, now
 
 def InlineKeyboardButton(text, callback_data=None, style=None, **kw):
     """زر ملوّن تلقائياً: تأكيد أخضر، حذف/إلغاء أحمر، والباقي أزرق."""
@@ -412,13 +412,12 @@ async def quick_text(update, ctx):
                 reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU); return
         # النص المعدّل بيمر بنفس تأكيد الصوتي
         if is_daughter(update):
-            import re
-            m = re.search(r"([\d][\d,]*)\s*(ألف|الف|مليون)?", text.translate(AR_DIGITS))
-            if not m:
+            found = extract_amount(normalize_misheard(text.translate(AR_DIGITS)))
+            if not found:
                 ctx.user_data["voice_edit"] = True
                 await update.message.reply_text("ما لقيت مبلغ بالنص، جرّبي مرة تانية مثال: صرفت 50 قرطاسية (أو «إلغاء»)", reply_markup=DAUGHTER_MENU); return
             from core import guess_category
-            amount = float(m.group(1).replace(",", "")) * {"ألف": 1000, "الف": 1000, "مليون": 1000000}.get(m.group(2), 1)
+            amount = found[0]
             category = guess_category(text, wallet=True)
             ctx.user_data["pending_voice"] = {"text": text, "wallet": True, "amount": amount, "category": category, "note": text}
             kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ سجّليها", callback_data="vok:0"),
@@ -943,8 +942,8 @@ def transcribe_voice(data: bytes) -> str:
     raise RuntimeError("no_voice_provider")
 
 def fix_transcript(text):
-    """خربطات سمعية جرّبناها فعلياً: «مازوت» انسمت «مع زود»."""
-    return text.replace("مع زود", "مازوت")
+    """خربطات سمعية جرّبناها فعلياً: «مازوت» انسمت «مع زود»، و«مصروف» انسمت «مسروف»."""
+    return normalize_misheard(text.replace("مع زود", "مازوت"))
 
 async def voice_handler(update, ctx):
     if not (allowed(update) or is_daughter(update)):
@@ -967,12 +966,11 @@ async def voice_handler(update, ctx):
         await update.message.reply_text("🤔 ما سمعت شي واضح، جرّب مرة تانية."); return
     text = fix_transcript(text)
     if is_daughter(update):
-        import re
-        m = re.search(r"([\d][\d,]*)\s*(ألف|الف|مليون)?", text.translate(AR_DIGITS))
-        if not m:
+        found = extract_amount(text.translate(AR_DIGITS))
+        if not found:
             await update.message.reply_text(f"سمعتك: «{text}»\nبس ما لقيت مبلغ. قولي مثلاً: صرفت 50 قرطاسية")
             return
-        amount = float(m.group(1).replace(",", "")) * {"ألف": 1000, "الف": 1000, "مليون": 1000000}.get(m.group(2), 1)
+        amount = found[0]
         from core import guess_category
         category = guess_category(text, wallet=True)
         ctx.user_data["pending_voice"] = {"text": text, "wallet": True, "amount": amount, "category": category, "note": text}
