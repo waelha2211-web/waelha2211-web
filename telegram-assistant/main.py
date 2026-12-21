@@ -25,6 +25,8 @@ from telegram.error import BadRequest as TelegramBadRequest
 from telegram.error import RetryAfter as TelegramRetryAfter
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
+from webhook_settings import resolve_webhook_settings
+
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
@@ -4271,15 +4273,23 @@ def main():
     asyncio.set_event_loop(asyncio.new_event_loop())
 
     if render_external_url:
-        webhook_secret = hashlib.sha256(TELEGRAM_BOT_TOKEN.encode("utf-8")).hexdigest()
-        webhook_url = f"{render_external_url.rstrip('/')}/{webhook_secret}"
-        logger.info("Starting Telegram Gemini assistant webhook on port %s...", port)
+        webhook = resolve_webhook_settings(
+            render_external_url=render_external_url,
+            public_webhook_url=os.getenv("PUBLIC_WEBHOOK_URL"),
+            webhook_secret=os.getenv("WEBHOOK_SECRET"),
+            bot_token=TELEGRAM_BOT_TOKEN,
+        )
+        logger.info(
+            "Starting Telegram Gemini assistant webhook on port %s (%s)...",
+            port,
+            "public front door" if webhook.public_front_door else "direct Render",
+        )
         app.run_webhook(
             listen="0.0.0.0",
             port=port,
-            url_path=webhook_secret,
-            webhook_url=webhook_url,
-            secret_token=webhook_secret,
+            url_path=webhook.url_path,
+            webhook_url=webhook.webhook_url,
+            secret_token=webhook.secret_token,
             allowed_updates=Update.ALL_TYPES,
         )
     else:
