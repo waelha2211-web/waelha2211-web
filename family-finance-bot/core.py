@@ -69,6 +69,11 @@ class DB:
             id {idcol}, kind TEXT, amount REAL, currency TEXT, category TEXT,
             note TEXT, person TEXT, user_id BIGINT, rate REAL, created_at TEXT)""")
         self.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
+        # منع تكرار تحديثات تيليغرام: كل update_id يُحجز مرة وحدة قبل تنفيذ
+        # أثره، حتى لو أعادت الواجهة أو تيليغرام تسليم التحديث نفسه ما
+        # تتسجل حركة مالية مرتين.
+        self.execute("""CREATE TABLE IF NOT EXISTS processed_updates(
+            update_id BIGINT PRIMARY KEY, processed_at TEXT)""")
         self.execute(f"""CREATE TABLE IF NOT EXISTS wallet(
             id {idcol}, kind TEXT, amount REAL, category TEXT,
             note TEXT, by_person TEXT, user_id BIGINT, created_at TEXT, tx_id BIGINT)""")
@@ -80,6 +85,26 @@ class DB:
             if "tx_id" not in cols:
                 self.execute("ALTER TABLE wallet ADD COLUMN tx_id BIGINT")
         if not self.pg: self.conn.commit()
+    def claim_update(self, update_id):
+        """يحجز update_id قبل معالجته. True أول مرة، وFalse إذا كان مكرراً.
+
+        الحجز نفسه هو الفحص: إدخال ذرّي بمفتاح أساسي، فتسليمان متزامنان
+        لنفس التحديث واحد منهما بس بيكسب. السجلات الأقدم من 30 يوماً
+        تُنظَّف، لأن تيليغرام ممكن يختار معرّفات عشوائية بعد خمول طويل.
+        """
+        cutoff = (now() - timedelta(days=30)).isoformat()
+        self.execute("DELETE FROM processed_updates WHERE processed_at<?", (cutoff,))
+        if self.pg:
+            cur = self.execute(
+                "INSERT INTO processed_updates(update_id,processed_at) VALUES(?,?) "
+                "ON CONFLICT(update_id) DO NOTHING RETURNING update_id",
+                (update_id, now().isoformat()))
+            return cur.fetchone() is not None
+        cur = self.execute(
+            "INSERT OR IGNORE INTO processed_updates(update_id,processed_at) VALUES(?,?)",
+            (update_id, now().isoformat()))
+        self.conn.commit()
+        return cur.rowcount == 1
     def migrate_to(self, new_url):
         """ينسخ كل الحركات والإعدادات لقاعدة جديدة فارغة. يرفض إذا الوجهة فيها حركات."""
         dst = DB(url=new_url)
