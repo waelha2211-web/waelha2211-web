@@ -6,9 +6,10 @@ from datetime import time
 from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, KeyboardButton,
                     BotCommand, BotCommandScopeChat)
 from telegram import InlineKeyboardButton as _IKB
-from telegram.ext import (Application, CommandHandler, MessageHandler, CallbackQueryHandler,
-                          ConversationHandler, ContextTypes, filters)
+from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
+                          CallbackQueryHandler, ConversationHandler, ContextTypes, TypeHandler, filters)
 from core import DB, report, parse_quick, parse_multi, extract_amount, normalize_misheard, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, AR_DIGITS, AR_NAMES, ar_name, fmt_syp, fmt_usd, TZ, now
+from webhook_settings import resolve_webhook_settings
 
 def InlineKeyboardButton(text, callback_data=None, style=None, **kw):
     """زر ملوّن تلقائياً: تأكيد أخضر، حذف/إلغاء أحمر، والباقي أزرق."""
@@ -1107,6 +1108,36 @@ async def setup_commands(app):
             ], scope=BotCommandScopeChat(DAUGHTER_ID))
         except Exception:
             pass
+async def dedup_guard(update, ctx):
+    """أول معالج لكل تحديث: بيحجز update_id بقاعدة البيانات قبل أي أثر.
+
+    إذا التحديث نفسه انسلّم مرتين (إعادة محاولة تيليغرام أو واجهة
+    Cloudflare)، الثاني بينرفض بصمت لأن الأول هو اللي بيرد. وإذا فشل
+    الحجز نفسه ما منسكت: منرد بالعربي ومنوقف، حتى ما تتسجل حركة دون
+    حماية من التكرار ولا يضيع طلب العائلة بصمت.
+    """
+    update_id = getattr(update, "update_id", None)
+    if update_id is None:
+        return
+    try:
+        first = db.claim_update(update_id)
+    except Exception:
+        log.exception("فشل حجز update_id %s بمنع التكرار", update_id)
+        try:
+            if getattr(update, "callback_query", None):
+                await update.callback_query.answer(
+                    "⚠️ صار خلل مؤقت عندي وما نفّذت الطلب. عيد المحاولة بعد شوي 👇",
+                    show_alert=True)
+            elif getattr(update, "effective_message", None):
+                await update.effective_message.reply_text(
+                    "⚠️ صار خلل مؤقت عندي وما نفّذت الطلب. عيد المحاولة بعد شوي، أو /cancel وبلّش من جديد 👇")
+        except Exception:
+            pass
+        raise ApplicationHandlerStop
+    if not first:
+        log.info("تحديث مكرر %s، تجاهلته", update_id)
+        raise ApplicationHandlerStop
+
 async def on_error(update, ctx):
     log.exception("خطأ غير متوقع بمعالج تحديث", exc_info=ctx.error)
     try:
@@ -1118,6 +1149,8 @@ async def on_error(update, ctx):
 def main():
     app = Application.builder().token(os.environ["BOT_TOKEN"]).post_init(setup_commands).build()
     app.add_error_handler(on_error)
+    # منع التكرار قبل كل المعالجات (مجموعة -1 قبل مجموعة المحادثات 0).
+    app.add_handler(TypeHandler(Update, dedup_guard), group=-1)
     conv = ConversationHandler(
         entry_points=[MessageHandler(filters.Regex("^➕ دخل$"), lambda u, c: begin_add(u, c, "income")),
                       MessageHandler(filters.Regex("^➖ مصروف$"), lambda u, c: begin_add(u, c, "expense"))],
@@ -1208,9 +1241,21 @@ def main():
     external = os.getenv("RENDER_EXTERNAL_URL", "")
     port = int(os.getenv("PORT", "0") or 0)
     if external and port:
-        print("💰 بوت مصاريف العائلة شغال (webhook)...")
-        app.run_webhook(listen="0.0.0.0", port=port, url_path=os.environ["BOT_TOKEN"],
-                        webhook_url=f"{external}/{os.environ['BOT_TOKEN']}")
+        # دون PUBLIC_WEBHOOK_URL وWEBHOOK_SECRET بيضل السلوك القديم نفسه:
+        # webhook مباشر على Render بمسار توكن البوت. معهما، تيليغرام
+        # بيبعت لواجهة Cloudflare الصاحية وهي بتسلّم لهون بسر مستقل.
+        webhook = resolve_webhook_settings(
+            render_external_url=external,
+            public_webhook_url=os.getenv("PUBLIC_WEBHOOK_URL"),
+            webhook_secret=os.getenv("WEBHOOK_SECRET"),
+            bot_token=os.environ["BOT_TOKEN"],
+        )
+        print("💰 بوت مصاريف العائلة شغال (webhook عبر واجهة Cloudflare)..."
+              if webhook.public_front_door else
+              "💰 بوت مصاريف العائلة شغال (webhook مباشر)...")
+        app.run_webhook(listen="0.0.0.0", port=port, url_path=webhook.url_path,
+                        webhook_url=webhook.webhook_url,
+                        secret_token=webhook.secret_token)
     else:
         print("💰 بوت مصاريف العائلة شغال (polling)...")
         app.run_polling()
