@@ -33,6 +33,7 @@ from reply_routing import (
     reply_max_output_tokens as _reply_max_output_tokens,
     reply_timing_seconds as _reply_timing_seconds,
     telegram_edit_interval_seconds,
+    has_visible_text,
     with_heavy_reply_instruction,
 )
 from webhook_settings import resolve_webhook_settings
@@ -1237,6 +1238,12 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
                     async for fragment in stream:
                         fragments.append(fragment)
                 answer = "".join(fragments)
+                if not has_visible_text(answer):
+                    # A stream can finish "successfully" with no visible text
+                    # (reasoning consumed the output cap, for example). That
+                    # is a provider failure, not an answer: fall through to
+                    # the next provider instead of showing the empty text.
+                    raise ProviderFailure("empty")
         except Exception as error:
             status = provider_error_status(error)
             latency_ms = (time.monotonic() - started) * 1000
@@ -1257,7 +1264,7 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
             else:
                 provider.record_failure(status)
                 logger.warning("Provider %s status=%s latency_ms=%d", provider.name, status, latency_ms)
-            if fragments or status == "refusal":
+            if has_visible_text("".join(fragments)) or status == "refusal":
                 if fragments and provider.name == "cloudflare":
                     record_cloudflare_text_use(messages, system_instruction, "".join(fragments))
                 return "".join(fragments)
@@ -1588,7 +1595,7 @@ async def stream_reply_to_telegram(
                 max_output_tokens=max_output_tokens,
             )
         except NoProvidersAvailable as first_error:
-            if first_error.status != 503 or state["buffer"]:
+            if first_error.status != 503 or has_visible_text(state["buffer"]):
                 raise
             # Every provider failed transiently (pressure/timeout) and the
             # failures just cooled them down, so an immediate user retry

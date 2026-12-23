@@ -136,3 +136,8 @@ def with_heavy_reply_instruction(system_instructions):
         name: text + HEAVY_REPLY_INSTRUCTION
         for name, text in system_instructions.items()
     }
+
+
+def has_visible_text(text):
+    """True when a provider answer carries something the user can read."""
+    return bool(text and text.strip())
