@@ -929,15 +929,24 @@ def _transcribe_cloudflare(data: bytes) -> str:
     return (result.get("text") or "").strip()
 
 def transcribe_voice(data: bytes) -> str:
-    """Groq أولاً إذا وُجد مفتاحه، وCloudflare احتياطياً عند غيابه أو فشله."""
+    """Groq أولاً إذا وُجد مفتاحه، وCloudflare احتياطياً عند غيابه أو فشله.
+
+    السجل بيذكر المزوّد اللي فرّغ فعلياً (دون نص التفريغ)، حتى يبين
+    من Logs إذا Groq شغال أو عم يفشل ونرجع لـCloudflare بصمت.
+    """
     errors = []
     if os.getenv("GROQ_API_KEY"):
         try:
-            return _transcribe_groq(data)
+            text = _transcribe_groq(data)
+            log.info("تفريغ صوتي provider=groq chars=%s", len(text))
+            return text
         except Exception as e:
+            log.warning("فشل تفريغ Groq (%s)، عم جرّب Cloudflare", type(e).__name__)
             errors.append(e)
     if os.getenv("CLOUDFLARE_ACCOUNT_ID") and os.getenv("CLOUDFLARE_API_TOKEN"):
-        return _transcribe_cloudflare(data)
+        text = _transcribe_cloudflare(data)
+        log.info("تفريغ صوتي provider=cloudflare chars=%s", len(text))
+        return text
     if errors:
         raise errors[0]
     raise RuntimeError("no_voice_provider")
@@ -961,6 +970,7 @@ async def voice_handler(update, ctx):
         import asyncio
         text = await asyncio.to_thread(transcribe_voice, data)
     except Exception:
+        log.exception("فشل تفريغ رسالة صوتية")
         await update.message.reply_text("⚠️ ما قدرت فرّغ الصوت، جرّب مرة تانية أو اكتبها كتابة.")
         return
     if not text:
