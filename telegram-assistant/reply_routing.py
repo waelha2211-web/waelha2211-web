@@ -57,3 +57,37 @@ def reply_timeout_seconds(
     if not media_items and is_heavy_message(prompt, max_chars):
         return max(normal_timeout_seconds, heavy_timeout_seconds)
     return normal_timeout_seconds
+
+
+def reply_timing_seconds(
+    prompt,
+    media_items=None,
+    *,
+    normal_timeout_seconds,
+    heavy_timeout_seconds,
+    normal_first_text_timeout_seconds,
+    heavy_first_text_timeout_seconds,
+    normal_stall_timeout_seconds,
+    heavy_stall_timeout_seconds,
+    max_chars=280,
+):
+    """Return ``(total, first_text, stall)`` budgets for one reply.
+
+    A longer total budget alone is not enough for heavy replies: under load
+    Nemotron can need more than the ordinary first-text/stall guard before
+    its first fragment, so the stream was cut at 25 seconds even though the
+    total heavy budget was 240 seconds. Heavy text therefore gets longer
+    first-text and silence budgets too; ordinary replies and media keep the
+    existing values (``None`` first-text preserves the provider-walk default,
+    including its longer last-provider budget).
+    """
+    if not media_items and is_heavy_message(prompt, max_chars):
+        return (
+            max(normal_timeout_seconds, heavy_timeout_seconds),
+            max(
+                normal_first_text_timeout_seconds,
+                heavy_first_text_timeout_seconds,
+            ),
+            max(normal_stall_timeout_seconds, heavy_stall_timeout_seconds),
+        )
+    return normal_timeout_seconds, None, None

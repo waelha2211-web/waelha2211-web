@@ -30,6 +30,7 @@ from reply_routing import (
     is_fast_route_message as _is_fast_route_message,
     is_heavy_message as _is_heavy_message,
     reply_timeout_seconds as _reply_timeout_seconds,
+    reply_timing_seconds as _reply_timing_seconds,
 )
 from webhook_settings import resolve_webhook_settings
 
@@ -426,6 +427,19 @@ HEAVY_REPLY_TIMEOUT_SECONDS = max(
     REPLY_TIMEOUT_SECONDS,
     positive_seconds("HEAVY_REPLY_TIMEOUT_SECONDS", 240),
 )
+# The total budget alone did not save a heavy reply on 2026-12-23: NVIDIA
+# returned 503 first, then on retry stayed silent past the 25-second stall
+# guard before its first fragment. Heavy replies therefore also get longer
+# first-text and silence budgets, still bounded by the 240-second total.
+HEAVY_FIRST_TEXT_TIMEOUT_SECONDS = max(
+    FIRST_TEXT_TIMEOUT_SECONDS,
+    LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS,
+    positive_seconds("HEAVY_FIRST_TEXT_TIMEOUT_SECONDS", 60),
+)
+HEAVY_STREAM_STALL_TIMEOUT_SECONDS = max(
+    STREAM_STALL_TIMEOUT_SECONDS,
+    positive_seconds("HEAVY_STREAM_STALL_TIMEOUT_SECONDS", 60),
+)
 # Memory extraction is a background call with its own budget and its own provider
 # preference, so a slow memory answer can never slow down or cool down a reply.
 MEMORY_EXTRACTION_TIMEOUT_SECONDS = positive_seconds("MEMORY_EXTRACTION_TIMEOUT_SECONDS", 20)
@@ -807,6 +821,20 @@ def reply_timeout_seconds(prompt, media_items=None):
         media_items,
         normal_timeout_seconds=REPLY_TIMEOUT_SECONDS,
         heavy_timeout_seconds=HEAVY_REPLY_TIMEOUT_SECONDS,
+        max_chars=FAST_ROUTE_MAX_CHARS,
+    )
+
+
+def reply_timing_seconds(prompt, media_items=None):
+    return _reply_timing_seconds(
+        prompt,
+        media_items,
+        normal_timeout_seconds=REPLY_TIMEOUT_SECONDS,
+        heavy_timeout_seconds=HEAVY_REPLY_TIMEOUT_SECONDS,
+        normal_first_text_timeout_seconds=FIRST_TEXT_TIMEOUT_SECONDS,
+        heavy_first_text_timeout_seconds=HEAVY_FIRST_TEXT_TIMEOUT_SECONDS,
+        normal_stall_timeout_seconds=STREAM_STALL_TIMEOUT_SECONDS,
+        heavy_stall_timeout_seconds=HEAVY_STREAM_STALL_TIMEOUT_SECONDS,
         max_chars=FAST_ROUTE_MAX_CHARS,
     )
 
@@ -1430,7 +1458,7 @@ async def send_long_reply(message, answer):
 
 async def stream_reply_to_telegram(
     message, providers, messages, system_instruction, deadline=None,
-    timeout_seconds=None,
+    timeout_seconds=None, first_text_timeout=None, stall_timeout=None,
 ):
     """Reuse the placeholder for the answer, including terminal provider errors."""
     timeout_seconds = timeout_seconds or REPLY_TIMEOUT_SECONDS
@@ -1494,7 +1522,12 @@ async def stream_reply_to_telegram(
     save_answer = True
     try:
         try:
-            answer = await walk_providers(providers, messages, system_instruction, on_delta, deadline=deadline)
+            answer = await walk_providers(
+                providers, messages, system_instruction, on_delta,
+                deadline=deadline,
+                first_text_timeout=first_text_timeout,
+                stall_timeout=stall_timeout,
+            )
         except NoProvidersAvailable as first_error:
             if first_error.status != 503 or state["buffer"]:
                 raise
@@ -1509,7 +1542,11 @@ async def stream_reply_to_telegram(
                 providers, messages, system_instruction, on_delta,
                 deadline=time.monotonic() + timeout_seconds,
                 ignore_cooldown=True,
-                first_text_timeout=LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS,
+                first_text_timeout=max(
+                    LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS,
+                    first_text_timeout or 0,
+                ),
+                stall_timeout=stall_timeout,
             )
     except NoProvidersAvailable as error:
         save_answer = False
@@ -2653,12 +2690,18 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
         history = trim_history(history, FAST_ROUTE_HISTORY_MESSAGES, HISTORY_MAX_CHARS // 2)
         logger.info("Route fast provider=%s chars=%d", reply_providers[0].name, len(prompt.strip()))
     reply_started = time.monotonic()
+    if deadline is None:
+        timeout_seconds, first_text_timeout, stall_timeout = reply_timing_seconds(
+            prompt, media_items
+        )
+    else:
+        timeout_seconds = first_text_timeout = stall_timeout = None
     answer = await stream_reply_to_telegram(
         message, reply_providers, (history, prompt, media_items), system_instruction,
         deadline=deadline,
-        timeout_seconds=(
-            reply_timeout_seconds(prompt, media_items) if deadline is None else None
-        ),
+        timeout_seconds=timeout_seconds,
+        first_text_timeout=first_text_timeout,
+        stall_timeout=stall_timeout,
     )
     reply_seconds = time.monotonic() - reply_started
     if answer:
