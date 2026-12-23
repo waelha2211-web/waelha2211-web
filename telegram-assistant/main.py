@@ -278,6 +278,12 @@ CLOUDFLARE_WHISPER_LANGUAGE = os.getenv("CLOUDFLARE_WHISPER_LANGUAGE", "ar").str
 VOICE_TRANSCRIPTION_TIMEOUT_SECONDS = positive_seconds(
     "VOICE_TRANSCRIPTION_TIMEOUT_SECONDS", 90
 )
+# Groq Whisper goes first when GROQ_API_KEY exists (same key as the text
+# provider): it is fast and keeps voice off the shared Cloudflare quota.
+# Cloudflare stays the fallback, Gemini the slow last resort.
+GROQ_WHISPER_MODEL = os.getenv(
+    "GROQ_WHISPER_MODEL", "whisper-large-v3-turbo"
+).strip() or "whisper-large-v3-turbo"
 # When Cloudflare is unconfigured or its shared daily quota is spent,
 # transcription falls back to Gemini (already configured for chat) so voice
 # notes keep working instead of stopping with the quota.
@@ -474,7 +480,7 @@ PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
 # one alone takes the strong slot. Without their keys both are skipped
 # entirely and nothing changes.
 STRONG_PROVIDER_NAMES = ("nvidia", "openrouter")
-DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,cohere,nvidia,openrouter"
+DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,nvidia,openrouter"
 RATE_LIMIT_ANSWER_TEXT = (
     "وصلنا مؤقتاً لحدّ الطلبات أو الحصة المجانية عند مزوّدي الذكاء الاصطناعي. "
     "جرّب بعد شوي؛ ما في داعي تعيد إرسال الملف إذا كنت أرسلته."
@@ -654,13 +660,6 @@ def build_provider_plan(environ=None):
         "groq": (
             read("GROQ_API_KEY"), "https://api.groq.com/openai/v1",
             configured_models(read, "GROQ_MODELS", "GROQ_MODEL", "openai/gpt-oss-120b"),
-        ),
-        "cohere": (
-            read("COHERE_API_KEY"), "https://api.cohere.ai/compatibility/v1",
-            configured_models(
-                read, "COHERE_MODELS", "COHERE_MODEL",
-                "command-a-plus-05-2026",
-            ),
         ),
         "nvidia": (
             read("NVIDIA_API_KEY"), "https://integrate.api.nvidia.com/v1",
@@ -998,10 +997,6 @@ def openai_options(provider, model):
         return {"extra_body": {"chat_template_kwargs": {"reasoning_effort": "low"}}}
     if provider.name == "groq" and model == "openai/gpt-oss-120b":
         return {"extra_body": {"reasoning_effort": "low", "reasoning_format": "hidden"}}
-    if provider.name == "cohere":
-        # Cohere's compatibility API maps reasoning effort "none" to
-        # thinking off, keeping the visible reply clean and fast.
-        return {"extra_body": {"reasoning_effort": "none"}}
     if provider.name == "nvidia":
         # Nemotron's visible thinking would pollute the reply (and slow the
         # first token); the stream reader already drops reasoning deltas,
@@ -3670,6 +3665,43 @@ class TranscriptionError(Exception):
         super().__init__(status)
 
 
+async def transcribe_audio_groq(audio_bytes, mime_type="audio/ogg", client=None):
+    """Transcribe audio on Groq Whisper and return text.
+
+    OpenAI-shaped multipart upload; language pinned to Arabic for the same
+    reason as Cloudflare (auto-detection misheard short Arabic notes).
+    """
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise TranscriptionError("not_configured")
+    model = os.getenv("GROQ_WHISPER_MODEL", "").strip() or GROQ_WHISPER_MODEL
+    extension = "mp3" if "mpeg" in (mime_type or "") or "mp3" in (mime_type or "") else "ogg"
+    owns_client = client is None
+    if owns_client:
+        client = httpx.AsyncClient(timeout=VOICE_TRANSCRIPTION_TIMEOUT_SECONDS)
+    try:
+        response = await client.post(
+            "https://api.groq.com/openai/v1/audio/transcriptions",
+            headers={"Authorization": f"Bearer {api_key}"},
+            data={"model": model, "language": "ar", "response_format": "json"},
+            files={"file": (f"voice.{extension}", audio_bytes, mime_type or "audio/ogg")},
+        )
+        if response.status_code == 429:
+            raise TranscriptionError("quota")
+        response.raise_for_status()
+        text = (response.json().get("text") or "").strip()
+        if not text:
+            raise TranscriptionError("empty_transcript")
+        return text
+    except TranscriptionError:
+        raise
+    except Exception as error:
+        raise TranscriptionError("transcription_failed") from error
+    finally:
+        if owns_client:
+            await client.aclose()
+
+
 async def transcribe_audio_cloudflare(audio_bytes, client=None, duration_seconds=None):
     """Transcribe audio on Cloudflare Workers AI (Whisper) and return text.
 
@@ -4130,7 +4162,14 @@ async def transcribe_audio_gemini(audio_bytes, mime_type="audio/ogg", client=Non
     raise TranscriptionError("transcription_failed") from state["last_error"]
 
 async def transcribe_audio_bytes(audio_bytes, mime_type="audio/ogg", client=None, gemini_client=None, duration_seconds=None):
-    """Cloudflare Whisper first, Gemini fallback on quota/absence/failure."""
+    """Groq Whisper first, Cloudflare fallback, Gemini last resort."""
+    try:
+        text = await transcribe_audio_groq(audio_bytes, mime_type)
+        logger.info("Voice status=ok provider=groq")
+        return text
+    except TranscriptionError as groq_error:
+        if groq_error.status != "not_configured":
+            logger.info("Voice groq failed status=%s; falling back", groq_error.status)
     try:
         return await transcribe_audio_cloudflare(
             audio_bytes, client=client, duration_seconds=duration_seconds
