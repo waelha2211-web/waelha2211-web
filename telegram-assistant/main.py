@@ -443,9 +443,12 @@ HEAVY_STREAM_STALL_TIMEOUT_SECONDS = max(
     positive_seconds("HEAVY_STREAM_STALL_TIMEOUT_SECONDS", 60),
 )
 # Without an output cap Nemotron generated for the full 240-second heavy
-# budget on 2026-12-23 and was cut off mid-answer. Cap heavy chat replies so
-# they finish inside the budget; site generation keeps its own uncapped path.
-HEAVY_REPLY_MAX_OUTPUT_TOKENS = positive_int("HEAVY_REPLY_MAX_OUTPUT_TOKENS", 2048)
+# budget on 2026-12-23 and was cut off mid-answer; even 2048 tokens did not
+# finish when NVIDIA spent 60s before its first fragment and OpenRouter then
+# streamed for the remaining 180s. Cap heavy chat replies at 1024 tokens and
+# ask for a concise complete answer so they finish inside the budget; site
+# generation keeps its own uncapped path.
+HEAVY_REPLY_MAX_OUTPUT_TOKENS = positive_int("HEAVY_REPLY_MAX_OUTPUT_TOKENS", 1024)
 # Memory extraction is a background call with its own budget and its own provider
 # preference, so a slow memory answer can never slow down or cool down a reply.
 MEMORY_EXTRACTION_TIMEOUT_SECONDS = positive_seconds("MEMORY_EXTRACTION_TIMEOUT_SECONDS", 20)
@@ -2737,6 +2740,12 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
 
     history = get_conversation_history(chat_id, user_id)
     system_instruction = build_system_instructions(user_id, chat_id)
+    if not media_items and is_heavy_message(prompt):
+        system_instruction += (
+            "\n\nهذا رد محادثة ثقيل على تيليغرام: اكتب جواباً كاملاً ومختصراً "
+            "بحدود 2500 حرف عربي تقريباً، بعناوين ونقاط عملية دون إطالة أو تكرار، "
+            "واختم بخلاصة واضحة حتى لا ينقطع الرد قبل اكتماله."
+        )
 
     save_conversation_message(chat_id, user_id, "user", prompt)
     save_message(chat_id, "user", prompt)
