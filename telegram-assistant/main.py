@@ -33,6 +33,7 @@ from reply_routing import (
     reply_max_output_tokens as _reply_max_output_tokens,
     reply_timing_seconds as _reply_timing_seconds,
     telegram_edit_interval_seconds,
+    continuation_messages,
     has_visible_text,
     with_heavy_reply_instruction,
 )
@@ -493,6 +494,15 @@ class ProviderFailure(Exception):
 
 class NoProvidersAvailable(ProviderFailure):
     pass
+
+
+class PartialReply(Exception):
+    """A provider streamed visible text, then cut off before finishing."""
+
+    def __init__(self, text, status):
+        self.text = text
+        self.status = status
+        super().__init__(str(status))
 
 
 class ProviderRefusal(Exception):
@@ -1195,7 +1205,7 @@ def log_prompt_size(provider_name, messages, system_instruction):
     )
 
 
-async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None, ignore_cooldown=False, first_text_timeout=None, stall_timeout=None, request_timeout=None, max_output_tokens=None):
+async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None, ignore_cooldown=False, first_text_timeout=None, stall_timeout=None, request_timeout=None, max_output_tokens=None, raise_partial=False):
     """Try eligible providers in order. Never mix text from different providers."""
     statuses = []
     if deadline is None:
@@ -1267,6 +1277,8 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
             if has_visible_text("".join(fragments)) or status == "refusal":
                 if fragments and provider.name == "cloudflare":
                     record_cloudflare_text_use(messages, system_instruction, "".join(fragments))
+                if raise_partial and status != "refusal":
+                    raise PartialReply("".join(fragments), status)
                 return "".join(fragments)
             statuses.append(status)
         else:
@@ -1586,35 +1598,78 @@ async def stream_reply_to_telegram(
 
     save_answer = True
     try:
-        try:
-            answer = await walk_providers(
-                providers, messages, system_instruction, on_delta,
-                deadline=deadline,
-                first_text_timeout=first_text_timeout,
-                stall_timeout=stall_timeout,
-                max_output_tokens=max_output_tokens,
-            )
-        except NoProvidersAvailable as first_error:
-            if first_error.status != 503 or has_visible_text(state["buffer"]):
-                raise
-            # Every provider failed transiently (pressure/timeout) and the
-            # failures just cooled them down, so an immediate user retry
-            # would find them all cooling. One short retry that ignores the
-            # cooldown gives a slow provider a second chance; no text was
-            # shown yet, so nothing can be duplicated.
-            logger.warning("Reply status=all_providers_unavailable_retrying")
-            await asyncio.sleep(3)
-            answer = await walk_providers(
-                providers, messages, system_instruction, on_delta,
-                deadline=time.monotonic() + timeout_seconds,
-                ignore_cooldown=True,
-                first_text_timeout=max(
-                    LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS,
-                    first_text_timeout or 0,
-                ),
-                stall_timeout=stall_timeout,
-                max_output_tokens=max_output_tokens,
-            )
+        # A heavy answer can outrun even the 240-second budget when the free
+        # Nemotron endpoint crawls (2026-12-23: NVIDIA streamed the full
+        # budget at a 1024-token cap and still cut off). Instead of showing
+        # the partial text as the final answer, ask a provider to continue
+        # from where it stopped, up to twice, appending to the same buffer.
+        current_messages = messages
+        continuations = 0
+        while True:
+            try:
+                answer = await walk_providers(
+                    providers, current_messages, system_instruction, on_delta,
+                    deadline=deadline,
+                    first_text_timeout=first_text_timeout,
+                    stall_timeout=stall_timeout,
+                    max_output_tokens=max_output_tokens,
+                    raise_partial=bool(max_output_tokens),
+                    ignore_cooldown=continuations > 0,
+                )
+                if continuations:
+                    # The continuation round returned only its own text; the
+                    # full answer is everything streamed into the buffer.
+                    answer = state["buffer"]
+                break
+            except PartialReply as partial:
+                if continuations >= 2:
+                    answer = state["buffer"]
+                    break
+                continuations += 1
+                logger.warning(
+                    "Reply status=continuing attempt=%d partial_chars=%d",
+                    continuations, len(state["buffer"]),
+                )
+                current_messages = continuation_messages(messages, state["buffer"])
+                deadline = time.monotonic() + timeout_seconds
+            except NoProvidersAvailable as first_error:
+                if has_visible_text(state["buffer"]):
+                    # A continuation round failed outright; keep the partial
+                    # answer already on screen rather than overwriting it.
+                    answer = state["buffer"]
+                    break
+                if first_error.status != 503:
+                    raise
+                # Every provider failed transiently (pressure/timeout) and
+                # the failures just cooled them down, so an immediate user
+                # retry would find them all cooling. One short retry that
+                # ignores the cooldown gives a slow provider a second
+                # chance; no text was shown yet, so nothing can duplicate.
+                logger.warning("Reply status=all_providers_unavailable_retrying")
+                await asyncio.sleep(3)
+                try:
+                    answer = await walk_providers(
+                        providers, messages, system_instruction, on_delta,
+                        deadline=time.monotonic() + timeout_seconds,
+                        ignore_cooldown=True,
+                        first_text_timeout=max(
+                            LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS,
+                            first_text_timeout or 0,
+                        ),
+                        stall_timeout=stall_timeout,
+                        max_output_tokens=max_output_tokens,
+                        raise_partial=bool(max_output_tokens),
+                    )
+                except PartialReply:
+                    continuations = 1
+                    logger.warning(
+                        "Reply status=continuing attempt=%d partial_chars=%d",
+                        continuations, len(state["buffer"]),
+                    )
+                    current_messages = continuation_messages(messages, state["buffer"])
+                    deadline = time.monotonic() + timeout_seconds
+                    continue
+                break
     except NoProvidersAvailable as error:
         save_answer = False
         if error.status == 429:

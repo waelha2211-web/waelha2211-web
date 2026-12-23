@@ -141,3 +141,19 @@ def with_heavy_reply_instruction(system_instructions):
 def has_visible_text(text):
     """True when a provider answer carries something the user can read."""
     return bool(text and text.strip())
+
+
+CONTINUATION_PROMPT = (
+    "أكمل الجواب السابق من حيث توقف تماماً، دون إعادة أي جزء منه ودون مقدمة، "
+    "واختم بخلاصة واضحة حتى يكتمل الجواب."
+)
+
+
+def continuation_messages(messages, partial_answer):
+    """Messages tuple that asks a provider to finish a cut-off answer."""
+    history, prompt, _media_items = messages
+    return (
+        list(history) + [("user", prompt), ("assistant", partial_answer)],
+        CONTINUATION_PROMPT,
+        None,
+    )

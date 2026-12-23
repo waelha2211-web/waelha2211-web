@@ -7,6 +7,7 @@ from reply_routing import (
     reply_max_output_tokens,
     reply_timing_seconds,
     telegram_edit_interval_seconds,
+    continuation_messages,
     has_visible_text,
     with_heavy_reply_instruction,
 )
@@ -110,6 +111,14 @@ class ReplyRoutingTests(unittest.TestCase):
         self.assertFalse(has_visible_text("  \n "))
         self.assertFalse(has_visible_text(None))
         self.assertTrue(has_visible_text(" جواب "))
+
+    def test_continuation_messages_carry_partial_answer(self):
+        history, prompt, media = continuation_messages(
+            ([("user", "سابق")], "حلّل كذا", None), "بداية الجواب"
+        )
+        self.assertEqual(history[-2:], [("user", "حلّل كذا"), ("assistant", "بداية الجواب")])
+        self.assertIn("أكمل الجواب السابق", prompt)
+        self.assertIsNone(media)
 
     def test_telegram_edit_pacing_eases_off(self):
         self.assertEqual(telegram_edit_interval_seconds(0), 1.0)
