@@ -569,7 +569,7 @@ def is_server_error(status):
 def combined_provider_status(statuses):
     if 429 in statuses:
         return 429
-    if any(is_server_error(status) or status in ("timeout", "network", "stalled") for status in statuses):
+    if any(is_server_error(status) or status in ("timeout", "network", "stalled", "length", "empty") for status in statuses):
         return 503
     return statuses[-1] if statuses else "not_configured"
 
@@ -1039,6 +1039,12 @@ async def openai_fragments(provider, model, messages, system_instruction, reques
                 raise ProviderRefusal
             if choice.finish_reason == "content_filter":
                 raise ProviderRefusal
+            if choice.finish_reason == "length":
+                # The output cap cut the answer mid-thought. For a heavy
+                # reply this is a partial answer to continue, not a success:
+                # NVIDIA ended status=ok at the 1024-token cap on 2026-12-23
+                # with the answer visibly unfinished.
+                raise ProviderFailure("length")
             if choice.finish_reason:
                 finished = True
     if not finished:
