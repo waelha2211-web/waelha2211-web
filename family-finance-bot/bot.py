@@ -891,8 +891,8 @@ def voice_configured() -> bool:
                 (os.getenv("CLOUDFLARE_ACCOUNT_ID") and os.getenv("CLOUDFLARE_API_TOKEN")))
 
 def _transcribe_groq(data: bytes) -> str:
-    import json, urllib.request, uuid
-    key = os.getenv("GROQ_API_KEY", "")
+    import json, urllib.error, urllib.request, uuid
+    key = os.getenv("GROQ_API_KEY", "").strip()
     if not key:
         raise RuntimeError("no_groq_key")
     boundary = uuid.uuid4().hex
@@ -903,15 +903,19 @@ def _transcribe_groq(data: bytes) -> str:
               "Content-Type: audio/ogg\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
     req = urllib.request.Request("https://api.groq.com/openai/v1/audio/transcriptions", data=body,
         headers={"Authorization": f"Bearer {key}", "Content-Type": f"multipart/form-data; boundary={boundary}"})
-    with urllib.request.urlopen(req, timeout=60) as r:
-        return json.loads(r.read()).get("text", "").strip()
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read()).get("text", "").strip()
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", "replace")[:300].replace("\n", " ")
+        raise RuntimeError(f"groq_http_{e.code}: {detail}") from e
 
 def _transcribe_cloudflare(data: bytes) -> str:
     """تفريغ عبر Cloudflare Workers AI ‏(@cf/openai/whisper-large-v3-turbo).
     يحتاج CLOUDFLARE_ACCOUNT_ID وCLOUDFLARE_API_TOKEN بمتغيرات Render."""
     import base64, json, urllib.request
-    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "")
-    token = os.getenv("CLOUDFLARE_API_TOKEN", "")
+    account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
+    token = os.getenv("CLOUDFLARE_API_TOKEN", "").strip()
     if not (account_id and token):
         raise RuntimeError("no_cloudflare_credentials")
     payload = json.dumps({
@@ -941,7 +945,7 @@ def transcribe_voice(data: bytes) -> str:
             log.info("تفريغ صوتي provider=groq chars=%s", len(text))
             return text
         except Exception as e:
-            log.warning("فشل تفريغ Groq (%s)، عم جرّب Cloudflare", type(e).__name__)
+            log.warning("فشل تفريغ Groq (%s: %s)، عم جرّب Cloudflare", type(e).__name__, str(e)[:300])
             errors.append(e)
     if os.getenv("CLOUDFLARE_ACCOUNT_ID") and os.getenv("CLOUDFLARE_API_TOKEN"):
         text = _transcribe_cloudflare(data)
