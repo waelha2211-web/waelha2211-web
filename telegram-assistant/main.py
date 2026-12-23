@@ -449,10 +449,10 @@ HEAVY_STREAM_STALL_TIMEOUT_SECONDS = max(
 # Without an output cap Nemotron generated for the full 240-second heavy
 # budget on 2026-12-23 and was cut off mid-answer; even 2048 tokens did not
 # finish when NVIDIA spent 60s before its first fragment and OpenRouter then
-# streamed for the remaining 180s. Cap heavy chat replies at 1024 tokens and
+# streamed for the remaining 180s. Cap heavy chat replies at 640 tokens and
 # ask for a concise complete answer so they finish inside the budget; site
 # generation keeps its own uncapped path.
-HEAVY_REPLY_MAX_OUTPUT_TOKENS = positive_int("HEAVY_REPLY_MAX_OUTPUT_TOKENS", 1024)
+HEAVY_REPLY_MAX_OUTPUT_TOKENS = positive_int("HEAVY_REPLY_MAX_OUTPUT_TOKENS", 640)
 # Memory extraction is a background call with its own budget and its own provider
 # preference, so a slow memory answer can never slow down or cool down a reply.
 MEMORY_EXTRACTION_TIMEOUT_SECONDS = positive_seconds("MEMORY_EXTRACTION_TIMEOUT_SECONDS", 20)
@@ -1632,7 +1632,7 @@ async def stream_reply_to_telegram(
                     answer = state["buffer"]
                 break
             except PartialReply as partial:
-                if continuations >= 3:
+                if continuations >= 2:
                     answer = state["buffer"]
                     break
                 continuations += 1
