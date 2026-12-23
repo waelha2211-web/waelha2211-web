@@ -6,6 +6,7 @@ from datetime import time
 from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, KeyboardButton,
                     BotCommand, BotCommandScopeChat)
 from telegram import InlineKeyboardButton as _IKB
+from telegram.error import BadRequest
 from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
                           CallbackQueryHandler, ConversationHandler, ContextTypes, TypeHandler, filters)
 from core import DB, report, parse_quick, parse_multi, extract_amount, normalize_misheard, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, AR_DIGITS, AR_NAMES, ar_name, fmt_syp, fmt_usd, TZ, now
@@ -22,6 +23,15 @@ def InlineKeyboardButton(text, callback_data=None, style=None, **kw):
         else:
             style = "primary"
     return _IKB(text, callback_data=callback_data, style=style, **kw)
+
+async def edit_cb(q, text, reply_markup=None):
+    """تعديل رسالة زر، مع تجاهل «Message is not modified» عند كبس الزر نفسه مرتين."""
+    try:
+        await q.edit_message_text(text, reply_markup=reply_markup)
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
 db = DB(os.getenv("DB_PATH", "finance.db"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").split(",") if x.strip()}
 NAMES = {}  # user_id -> الاسم المعروض، من متغير NAMES=123:وائل,456:زوجتي
@@ -132,12 +142,12 @@ async def got_currency(update, ctx):
     ctx.user_data["tx"]["currency"] = q.data.split(":")[1]
     cats = EXPENSE_CATS if ctx.user_data["tx"]["kind"] == "expense" else INCOME_CATS
     rows = [[InlineKeyboardButton(c, callback_data=f"cat:{c}")] for c in cats]
-    await q.edit_message_text("شو التصنيف؟", reply_markup=InlineKeyboardMarkup(rows))
+    await edit_cb(q, "شو التصنيف؟", reply_markup=InlineKeyboardMarkup(rows))
     return CATEGORY
 async def got_category(update, ctx):
     q = update.callback_query; await q.answer()
     ctx.user_data["tx"]["category"] = q.data.split(":", 1)[1]
-    await q.edit_message_text("📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
+    await edit_cb(q, "📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
     return NOTE
 async def got_note(update, ctx):
     tx = ctx.user_data.get("tx")
@@ -259,9 +269,9 @@ async def fix_old_cb(update, ctx):
     if not allowed(update): return
     if q.data == "fixold:yes":
         n = db.convert_old_to_new()
-        await q.edit_message_text(f"✅ تحوّلت {n} حركة لليرة الجديدة. جرّب 📊 تقرير اليوم لتشوف الأرقام مضبوطة.")
+        await edit_cb(q, f"✅ تحوّلت {n} حركة لليرة الجديدة. جرّب 📊 تقرير اليوم لتشوف الأرقام مضبوطة.")
     else:
-        await q.edit_message_text("تمام، ما غيّرت شي 👍")
+        await edit_cb(q, "تمام، ما غيّرت شي 👍")
 async def budget_cmd(update, ctx):
     if not await guard(update): return
     if ctx.args:
@@ -309,23 +319,23 @@ async def tx_cb(update, ctx):
     action, tx_id = q.data.split(":"); tx_id = int(tx_id)
     tx = db.get_tx(tx_id)
     if not tx:
-        await q.edit_message_text("هالحركة ما عادت موجودة 🤷"); return
+        await edit_cb(q, "هالحركة ما عادت موجودة 🤷"); return
     if action == "txdel":
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ إي، احذف", callback_data=f"txdelok:{tx_id}"),
                                     InlineKeyboardButton("❌ لأ", callback_data="txcancel:0")]])
-        await q.edit_message_text(f"متأكد بدك تحذف هالحركة؟\n{tx_line(tx)}", reply_markup=kb)
+        await edit_cb(q, f"متأكد بدك تحذف هالحركة؟\n{tx_line(tx)}", reply_markup=kb)
     elif action == "txdelok":
         gone = db.delete_tx(tx_id)
-        await q.edit_message_text(f"🗑 انحذفت: {tx_line(gone)}" if gone else "هالحركة ما عادت موجودة 🤷")
+        await edit_cb(q, f"🗑 انحذفت: {tx_line(gone)}" if gone else "هالحركة ما عادت موجودة 🤷")
         for uid in ALLOWED:
             if uid != update.effective_user.id and gone:
                 try: await ctx.bot.send_message(uid, f"🗑 {person(update)} حذف حركة: {tx_line(gone)}")
                 except Exception: pass
     elif action == "txedit":
         ctx.user_data["edit_tx"] = tx_id
-        await q.edit_message_text(f"✏️ اكتب المبلغ الصحيح لهالحركة (نفس العملة):\n{tx_line(tx)}\nأو ابعت «إلغاء»")
+        await edit_cb(q, f"✏️ اكتب المبلغ الصحيح لهالحركة (نفس العملة):\n{tx_line(tx)}\nأو ابعت «إلغاء»")
     else:
-        await q.edit_message_text("تمام، ما غيّرت شي 👍")
+        await edit_cb(q, "تمام، ما غيّرت شي 👍")
 async def edit_amount_text(update, ctx):
     """إذا في تعديل مبلغ معلّق، الرسالة الجاية هي المبلغ الجديد."""
     tx_id = ctx.user_data.get("edit_tx")
@@ -382,7 +392,7 @@ async def batch_undo_cb(update, ctx):
     q = update.callback_query; await q.answer()
     pending = ctx.user_data.pop("pending_batch", None)
     if not pending:
-        await q.edit_message_text("هالدفعة ما عادت قابلة للتراجع من هون، احذف الحركات من «الحركات» إذا لزم 🤷")
+        await edit_cb(q, "هالدفعة ما عادت قابلة للتراجع من هون، احذف الحركات من «الحركات» إذا لزم 🤷")
         return
     gone = 0
     if pending["kind"] == "wallet":
@@ -390,7 +400,7 @@ async def batch_undo_cb(update, ctx):
         for wid in pending["ids"]:
             if db.wallet_delete(wid): gone += 1
         bal = db.wallet_balance()
-        await q.edit_message_text(f"↩️ انحذف {gone} صرف من الدفعة\n👛 صار رصيدك: {fmt_syp(bal)}")
+        await edit_cb(q, f"↩️ انحذف {gone} صرف من الدفعة\n👛 صار رصيدك: {fmt_syp(bal)}")
         for uid in ALLOWED:
             try: await ctx.bot.send_message(uid, f"↩️ {DAUGHTER_NAME} تراجعت عن دفعة {gone} صرف\n👛 باقي معها: {fmt_syp(bal)}")
             except Exception: pass
@@ -398,7 +408,7 @@ async def batch_undo_cb(update, ctx):
     if not allowed(update): return
     for tx_id in pending["ids"]:
         if db.delete_tx(tx_id): gone += 1
-    await q.edit_message_text(f"↩️ انحذفت الدفعة كلها ({gone} حركة)")
+    await edit_cb(q, f"↩️ انحذفت الدفعة كلها ({gone} حركة)")
     for uid in ALLOWED:
         if uid != update.effective_user.id:
             try: await ctx.bot.send_message(uid, f"↩️ {person(update)} تراجع عن دفعة {gone} حركة")
@@ -532,19 +542,19 @@ async def wallet_delete_cb(update, ctx):
     if not allowed(update): return
     action, wid = q.data.split(":"); wid = int(wid)
     if action == "wdelcancel":
-        await q.edit_message_text(await wallet_list_text(), reply_markup=wallet_delete_kb()); return
+        await edit_cb(q, await wallet_list_text(), reply_markup=wallet_delete_kb()); return
     w = db.wallet_get(wid)
     if not w:
-        await q.edit_message_text("هالحركة ما عادت موجودة 🤷"); return
+        await edit_cb(q, "هالحركة ما عادت موجودة 🤷"); return
     if action == "wdel":
         extra = "\nوبينحذف معها مصروف العائلة المرتبط فيها." if w["kind"] == "credit" else ""
         kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ إي، احذف", callback_data=f"wdelok:{wid}"),
                                     InlineKeyboardButton("❌ لأ", callback_data="wdelcancel:0")]])
-        await q.edit_message_text(f"متأكد بدك تحذف هالحركة من محفظة {DAUGHTER_NAME}؟\n{wallet_line(w)}{extra}", reply_markup=kb)
+        await edit_cb(q, f"متأكد بدك تحذف هالحركة من محفظة {DAUGHTER_NAME}؟\n{wallet_line(w)}{extra}", reply_markup=kb)
         return
     gone = db.wallet_delete(wid)
     bal = db.wallet_balance()
-    await q.edit_message_text(f"🗑 انحذفت: {wallet_line(gone)}\n👛 صار رصيد {DAUGHTER_NAME}: {fmt_syp(bal)}")
+    await edit_cb(q, f"🗑 انحذفت: {wallet_line(gone)}\n👛 صار رصيد {DAUGHTER_NAME}: {fmt_syp(bal)}")
     for uid in ALLOWED:
         if uid != update.effective_user.id:
             try: await ctx.bot.send_message(uid, f"🗑 {person(update)} حذف من محفظة {DAUGHTER_NAME}: {wallet_line(gone)}\n👛 صار رصيدها: {fmt_syp(bal)}")
@@ -558,7 +568,7 @@ async def wallet_begin(update, ctx, mode):
     text = (f"💵 قديش عطيت {DAUGHTER_NAME}؟ (بالليرة الجديدة، مثال: 200)" if mode == "topup"
             else "💵 قديش صرفت؟ (بالليرة الجديدة، مثال: 50)")
     if q:
-        await q.answer(); await q.edit_message_text(text)
+        await q.answer(); await edit_cb(q, text)
     else:
         await update.message.reply_text(text)
     return W_AMOUNT
@@ -588,7 +598,7 @@ async def wallet_amount(update, ctx):
 async def wallet_cat(update, ctx):
     q = update.callback_query; await q.answer()
     ctx.user_data["wallet"]["category"] = q.data.split(":", 1)[1]
-    await q.edit_message_text("📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
+    await edit_cb(q, "📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
     return W_NOTE
 async def wallet_note(update, ctx):
     w = ctx.user_data.get("wallet")
@@ -639,7 +649,7 @@ async def wallet_cb(update, ctx):
     action = q.data.split(":")[0]
     if action == "wlist":
         await q.answer()
-        if allowed(update): await q.edit_message_text(await wallet_list_text(), reply_markup=wallet_delete_kb())
+        if allowed(update): await edit_cb(q, await wallet_list_text(), reply_markup=wallet_delete_kb())
         return ConversationHandler.END
     if not allowed(update):
         await q.answer("🔒", show_alert=True); return ConversationHandler.END
@@ -698,12 +708,12 @@ async def recurring_cb(update, ctx):
     action, rid = q.data.split(":")
     if action == "rdel":
         r = db.recurring_delete(int(rid))
-        await q.edit_message_text(f"🗑 انحذفت المتكررة: {r['name']}" if r else "ما عادت موجودة 🤷")
+        await edit_cb(q, f"🗑 انحذفت المتكررة: {r['name']}" if r else "ما عادت موجودة 🤷")
         return ConversationHandler.END
     if action in ("rpay", "rskip"):
         r = db.recurring_get(int(rid))
         if not r:
-            await q.edit_message_text("هالمتكررة ما عادت موجودة 🤷"); return ConversationHandler.END
+            await edit_cb(q, "هالمتكررة ما عادت موجودة 🤷"); return ConversationHandler.END
         if action == "rpay":
             db.add(r["kind"], r["amount"], r["currency"], r["category"], r["name"], person(update), update.effective_user.id)
             extra = ""
@@ -714,21 +724,21 @@ async def recurring_cb(update, ctx):
                     try: await ctx.bot.send_message(DAUGHTER_ID, f"🎉 وصلك مصروفك {fmt_syp(r['amount'])}! صار رصيدك {fmt_syp(db.wallet_balance())}")
                     except Exception: pass
             nd = db.recurring_advance(r["id"])
-            await q.edit_message_text(f"✅ تسجّلت: {recurring_line(r)}{extra}\n🔁 الاستحقاق الجاي: {nd}")
+            await edit_cb(q, f"✅ تسجّلت: {recurring_line(r)}{extra}\n🔁 الاستحقاق الجاي: {nd}")
         else:
             nd = db.recurring_advance(r["id"])
-            await q.edit_message_text(f"⏭ تخطينا هالمرة: {r['name']}\n🔁 الاستحقاق الجاي: {nd}")
+            await edit_cb(q, f"⏭ تخطينا هالمرة: {r['name']}\n🔁 الاستحقاق الجاي: {nd}")
         return ConversationHandler.END
     # radd
     ctx.user_data["rec"] = {}
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔴 مصروف", callback_data="rkind:expense"),
                                 InlineKeyboardButton("🟢 دخل", callback_data="rkind:income")]])
-    await q.edit_message_text("شو نوعها؟", reply_markup=kb)
+    await edit_cb(q, "شو نوعها؟", reply_markup=kb)
     return R_NAME
 async def recurring_kind(update, ctx):
     q = update.callback_query; await q.answer()
     ctx.user_data["rec"] = {"kind": q.data.split(":")[1]}
-    await q.edit_message_text("📝 شو اسمها؟ (مثال: إيجار البيت / اشتراك إنترنت / مصروف سالي)")
+    await edit_cb(q, "📝 شو اسمها؟ (مثال: إيجار البيت / اشتراك إنترنت / مصروف سالي)")
     return R_NAME
 async def recurring_name(update, ctx):
     if "kind" not in ctx.user_data.get("rec", {}):
@@ -755,14 +765,14 @@ async def recurring_cur(update, ctx):
     if ctx.user_data["rec"]["kind"] == "expense":
         cats = cats + [f"👧 مصروف {DAUGHTER_NAME}"]
     rows = [[InlineKeyboardButton(c, callback_data=f"rcat:{c}")] for c in cats]
-    await q.edit_message_text("شو التصنيف؟", reply_markup=InlineKeyboardMarkup(rows))
+    await edit_cb(q, "شو التصنيف؟", reply_markup=InlineKeyboardMarkup(rows))
     return R_CAT
 async def recurring_cat(update, ctx):
     q = update.callback_query; await q.answer()
     ctx.user_data["rec"]["category"] = q.data.split(":", 1)[1]
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("🗓 كل شهر", callback_data="rfreq:monthly"),
                                 InlineKeyboardButton("📅 كل أسبوع", callback_data="rfreq:weekly")]])
-    await q.edit_message_text("كل قديش بتتكرر؟", reply_markup=kb)
+    await edit_cb(q, "كل قديش بتتكرر؟", reply_markup=kb)
     return R_FREQ
 async def recurring_freq(update, ctx):
     q = update.callback_query; await q.answer()
@@ -770,9 +780,9 @@ async def recurring_freq(update, ctx):
     ctx.user_data["rec"]["freq"] = freq
     if freq == "weekly":
         rows = [[InlineKeyboardButton(WEEKDAYS_AR[i], callback_data=f"rday:{i}")] for i in range(7)]
-        await q.edit_message_text("أي يوم بالأسبوع؟", reply_markup=InlineKeyboardMarkup(rows))
+        await edit_cb(q, "أي يوم بالأسبوع؟", reply_markup=InlineKeyboardMarkup(rows))
         return R_DAY
-    await q.edit_message_text("أي يوم بالشهر؟ اكتب رقم من 1 لـ 28 (مثال: 1)")
+    await edit_cb(q, "أي يوم بالشهر؟ اكتب رقم من 1 لـ 28 (مثال: 1)")
     return R_DAY
 async def recurring_day(update, ctx):
     rec = ctx.user_data.get("rec", {})
@@ -789,7 +799,7 @@ async def recurring_day(update, ctx):
     r = db.recurring_list()[-1]
     text = f"✅ انضافت متكررة:\n{recurring_line(r)}\nبنبّهك قبل الاستحقاق بيومين 🔔"
     if update.callback_query:
-        await update.callback_query.edit_message_text(text)
+        await edit_cb(update.callback_query, text)
     else:
         await update.message.reply_text(text, reply_markup=MENU)
     return ConversationHandler.END
@@ -836,17 +846,17 @@ async def goals_cb(update, ctx):
     action, gid = q.data.split(":")
     if action == "gdel":
         g = db.goal_delete(int(gid))
-        await q.edit_message_text(f"🗑 انحذف الهدف: {g['name']} (كان فيه {fmt_syp(g['saved'])})" if g else "ما عاد موجود 🤷")
+        await edit_cb(q, f"🗑 انحذف الهدف: {g['name']} (كان فيه {fmt_syp(g['saved'])})" if g else "ما عاد موجود 🤷")
         return ConversationHandler.END
     if action == "gdep":
         g = db.goal_get(int(gid))
         if not g:
-            await q.edit_message_text("هالهدف ما عاد موجود 🤷"); return ConversationHandler.END
+            await edit_cb(q, "هالهدف ما عاد موجود 🤷"); return ConversationHandler.END
         ctx.user_data["goal"] = {"id": int(gid)}
-        await q.edit_message_text(f"💰 قديش بدك تحط بحصالة «{g['name']}»؟ (بالليرة الجديدة)")
+        await edit_cb(q, f"💰 قديش بدك تحط بحصالة «{g['name']}»؟ (بالليرة الجديدة)")
         return G_AMOUNT
     ctx.user_data["goal"] = {}
-    await q.edit_message_text("🐷 شو اسم الهدف؟ (مثال: رحلة الصيف / لابتوب / طوارئ)")
+    await edit_cb(q, "🐷 شو اسم الهدف؟ (مثال: رحلة الصيف / لابتوب / طوارئ)")
     return G_NAME
 async def goal_name(update, ctx):
     ctx.user_data["goal"]["name"] = update.message.text.strip()
@@ -902,7 +912,8 @@ def _transcribe_groq(data: bytes) -> str:
     body += (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice.ogg\"\r\n"
               "Content-Type: audio/ogg\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
     req = urllib.request.Request("https://api.groq.com/openai/v1/audio/transcriptions", data=body,
-        headers={"Authorization": f"Bearer {key}", "Content-Type": f"multipart/form-data; boundary={boundary}"})
+        headers={"Authorization": f"Bearer {key}", "Content-Type": f"multipart/form-data; boundary={boundary}",
+                 "User-Agent": "family-finance-bot/1.0 (+https://kharbashat.cv)", "Accept": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
             return json.loads(r.read()).get("text", "").strip()
@@ -926,7 +937,8 @@ def _transcribe_cloudflare(data: bytes) -> str:
     req = urllib.request.Request(
         f"https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/run/@cf/openai/whisper-large-v3-turbo",
         data=payload,
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json",
+                 "User-Agent": "family-finance-bot/1.0 (+https://kharbashat.cv)"})
     with urllib.request.urlopen(req, timeout=60) as r:
         body = json.loads(r.read())
     result = body.get("result") or {}
@@ -1011,23 +1023,23 @@ async def voice_cb(update, ctx):
     if q.data == "vedit:0":
         pending = ctx.user_data.get("pending_voice") or {}
         ctx.user_data["voice_edit"] = True
-        await q.edit_message_text(
+        await edit_cb(q, 
             f"✏️ سمعتك: «{pending.get('text','')}»\nابعت النص الصح برسالة وحدة، مثال: صرفت 1300 محروقات\n(أو «إلغاء» للتراجع)")
         return
     pending = ctx.user_data.pop("pending_voice", None)
     if q.data == "vno:0" or not pending:
-        await q.edit_message_text("انلغت 👍"); return
+        await edit_cb(q, "انلغت 👍"); return
     if pending.get("wallet"):
         if not is_daughter(update): return
         db.wallet_add("debit", pending["amount"], pending["category"], pending["note"], person(update), update.effective_user.id)
         bal = db.wallet_balance()
-        await q.edit_message_text(f"✅ تسجّل صرف {fmt_syp(pending['amount'])} {pending['category']}\n👛 باقي معك: {fmt_syp(bal)}")
+        await edit_cb(q, f"✅ تسجّل صرف {fmt_syp(pending['amount'])} {pending['category']}\n👛 باقي معك: {fmt_syp(bal)}")
         for uid in ALLOWED:
             try: await ctx.bot.send_message(uid, f"💸 {DAUGHTER_NAME} صرفت {fmt_syp(pending['amount'])} {pending['category']} (صوتياً)\n👛 باقي معها: {fmt_syp(bal)}")
             except Exception: pass
         return
     if not allowed(update): return
-    await q.edit_message_text("✅ عم سجّلها...")
+    await edit_cb(q, "✅ عم سجّلها...")
     await save_and_confirm(update, ctx, pending["kind"], pending["amount"], pending["currency"], pending["category"], pending["note"])
 
 # ---------- التقارير التلقائية ----------
