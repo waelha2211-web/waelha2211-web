@@ -116,3 +116,23 @@ def telegram_edit_interval_seconds(elapsed_seconds):
     if elapsed_seconds < 120:
         return 3.0
     return 5.0
+
+
+HEAVY_REPLY_INSTRUCTION = (
+    "\n\nهذا رد محادثة ثقيل على تيليغرام: اكتب جواباً كاملاً ومختصراً "
+    "بحدود 2500 حرف عربي تقريباً، بعناوين ونقاط عملية دون إطالة أو تكرار، "
+    "واختم بخلاصة واضحة حتى لا ينقطع الرد قبل اكتماله."
+)
+
+
+def with_heavy_reply_instruction(system_instructions):
+    """Append the concise-answer instruction to every provider variant.
+
+    build_system_instructions returns a dict (full Gemini text plus a compact
+    fallback text), not a single string; PR #74 appended to the dict itself
+    and every heavy reply failed with TypeError before reaching a provider.
+    """
+    return {
+        name: text + HEAVY_REPLY_INSTRUCTION
+        for name, text in system_instructions.items()
+    }
