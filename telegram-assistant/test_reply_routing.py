@@ -7,6 +7,7 @@ from reply_routing import (
     reply_max_output_tokens,
     reply_timing_seconds,
     telegram_edit_interval_seconds,
+    continuation_max_output_tokens,
     continuation_messages,
     has_visible_text,
     with_heavy_reply_instruction,
@@ -118,7 +119,13 @@ class ReplyRoutingTests(unittest.TestCase):
         )
         self.assertEqual(history[-2:], [("user", "حلّل كذا"), ("assistant", "بداية الجواب")])
         self.assertIn("أكمل الجواب السابق", prompt)
+        self.assertIn("800 حرف", prompt)
         self.assertIsNone(media)
+
+    def test_continuation_is_a_small_wrap_up(self):
+        self.assertEqual(continuation_max_output_tokens(1024), 384)
+        self.assertEqual(continuation_max_output_tokens(256), 256)
+        self.assertIsNone(continuation_max_output_tokens(None))
 
     def test_telegram_edit_pacing_eases_off(self):
         self.assertEqual(telegram_edit_interval_seconds(0), 1.0)

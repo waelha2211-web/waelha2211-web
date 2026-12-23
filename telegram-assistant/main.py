@@ -33,6 +33,7 @@ from reply_routing import (
     reply_max_output_tokens as _reply_max_output_tokens,
     reply_timing_seconds as _reply_timing_seconds,
     telegram_edit_interval_seconds,
+    continuation_max_output_tokens,
     continuation_messages,
     has_visible_text,
     with_heavy_reply_instruction,
@@ -1618,7 +1619,10 @@ async def stream_reply_to_telegram(
                     deadline=deadline,
                     first_text_timeout=first_text_timeout,
                     stall_timeout=stall_timeout,
-                    max_output_tokens=max_output_tokens,
+                    max_output_tokens=(
+                        continuation_max_output_tokens(max_output_tokens)
+                        if continuations else max_output_tokens
+                    ),
                     raise_partial=bool(max_output_tokens),
                     ignore_cooldown=continuations > 0,
                 )
@@ -1628,7 +1632,7 @@ async def stream_reply_to_telegram(
                     answer = state["buffer"]
                 break
             except PartialReply as partial:
-                if continuations >= 2:
+                if continuations >= 3:
                     answer = state["buffer"]
                     break
                 continuations += 1
