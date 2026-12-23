@@ -474,7 +474,7 @@ PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
 # one alone takes the strong slot. Without their keys both are skipped
 # entirely and nothing changes.
 STRONG_PROVIDER_NAMES = ("nvidia", "openrouter")
-DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,nvidia,openrouter"
+DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,cohere,nvidia,openrouter"
 RATE_LIMIT_ANSWER_TEXT = (
     "وصلنا مؤقتاً لحدّ الطلبات أو الحصة المجانية عند مزوّدي الذكاء الاصطناعي. "
     "جرّب بعد شوي؛ ما في داعي تعيد إرسال الملف إذا كنت أرسلته."
@@ -654,6 +654,13 @@ def build_provider_plan(environ=None):
         "groq": (
             read("GROQ_API_KEY"), "https://api.groq.com/openai/v1",
             configured_models(read, "GROQ_MODELS", "GROQ_MODEL", "openai/gpt-oss-120b"),
+        ),
+        "cohere": (
+            read("COHERE_API_KEY"), "https://api.cohere.ai/compatibility/v1",
+            configured_models(
+                read, "COHERE_MODELS", "COHERE_MODEL",
+                "command-a-plus-05-2026",
+            ),
         ),
         "nvidia": (
             read("NVIDIA_API_KEY"), "https://integrate.api.nvidia.com/v1",
@@ -991,6 +998,10 @@ def openai_options(provider, model):
         return {"extra_body": {"chat_template_kwargs": {"reasoning_effort": "low"}}}
     if provider.name == "groq" and model == "openai/gpt-oss-120b":
         return {"extra_body": {"reasoning_effort": "low", "reasoning_format": "hidden"}}
+    if provider.name == "cohere":
+        # Cohere's compatibility API maps reasoning effort "none" to
+        # thinking off, keeping the visible reply clean and fast.
+        return {"extra_body": {"reasoning_effort": "none"}}
     if provider.name == "nvidia":
         # Nemotron's visible thinking would pollute the reply (and slow the
         # first token); the stream reader already drops reasoning deltas,
