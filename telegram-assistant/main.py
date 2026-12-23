@@ -25,6 +25,12 @@ from telegram.error import BadRequest as TelegramBadRequest
 from telegram.error import RetryAfter as TelegramRetryAfter
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, TypeHandler, filters
 
+from reply_routing import (
+    HEAVY_MESSAGE_MARKERS,
+    is_fast_route_message as _is_fast_route_message,
+    is_heavy_message as _is_heavy_message,
+    reply_timeout_seconds as _reply_timeout_seconds,
+)
 from webhook_settings import resolve_webhook_settings
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -412,6 +418,14 @@ def log_cloudflare_media_failure(kind, response):
 # the gap before the first one, and a longer gap ends that provider's stream.
 STREAM_STALL_TIMEOUT_SECONDS = positive_seconds("STREAM_STALL_TIMEOUT_SECONDS", 20)
 REPLY_TIMEOUT_SECONDS = positive_seconds("REPLY_TIMEOUT_SECONDS", 90)
+# Heavy text is routed to Nemotron first. A live 2026-12-23 reply was still
+# streaming usefully when the normal 90-second deadline cut it off, so heavy
+# replies get their own total budget; ordinary replies keep the shorter one
+# so provider failures still surface quickly.
+HEAVY_REPLY_TIMEOUT_SECONDS = max(
+    REPLY_TIMEOUT_SECONDS,
+    positive_seconds("HEAVY_REPLY_TIMEOUT_SECONDS", 240),
+)
 # Memory extraction is a background call with its own budget and its own provider
 # preference, so a slow memory answer can never slow down or cool down a reply.
 MEMORY_EXTRACTION_TIMEOUT_SECONDS = positive_seconds("MEMORY_EXTRACTION_TIMEOUT_SECONDS", 20)
@@ -779,39 +793,22 @@ async def gemini_fragments(provider, model, messages, system_instruction, reques
     yield extract_response_text(result)
 
 
-# Markers that make even a short message "heavy": code, links to read, or an
-# explicit request for analysis/writing work. Those stay on the normal order
-# (Gemini first) where quality matters more than the first token's speed.
-HEAVY_MESSAGE_MARKERS = (
-    "```", "http://", "https://",
-    "اكتب كود", "برمج", "حلّل", "حلل", "لخّص", "لخص", "ترجم",
-    "مقال", "قارن", "ابحث", "صمّم", "صمم", "ابني موقع", "ابنِ موقع",
-)
-
-
 def is_fast_route_message(prompt, media_items=None):
-    """True when a message is short and simple enough for the fast provider."""
-    if media_items or FAST_ROUTE_MAX_CHARS <= 0:
-        return False
-    text = (prompt or "").strip()
-    if not text or len(text) > FAST_ROUTE_MAX_CHARS:
-        return False
-    if text.count("\n") > 3:
-        return False
-    lowered = text.lower()
-    return not any(marker in lowered for marker in HEAVY_MESSAGE_MARKERS)
+    return _is_fast_route_message(prompt, media_items, FAST_ROUTE_MAX_CHARS)
 
 
 def is_heavy_message(prompt):
-    """True when a message is long or complex enough for the strong provider."""
-    text = (prompt or "").strip()
-    if not text:
-        return False
-    threshold = FAST_ROUTE_MAX_CHARS if FAST_ROUTE_MAX_CHARS > 0 else 280
-    if len(text) > threshold or text.count("\n") > 3:
-        return True
-    lowered = text.lower()
-    return any(marker in lowered for marker in HEAVY_MESSAGE_MARKERS)
+    return _is_heavy_message(prompt, FAST_ROUTE_MAX_CHARS)
+
+
+def reply_timeout_seconds(prompt, media_items=None):
+    return _reply_timeout_seconds(
+        prompt,
+        media_items,
+        normal_timeout_seconds=REPLY_TIMEOUT_SECONDS,
+        heavy_timeout_seconds=HEAVY_REPLY_TIMEOUT_SECONDS,
+        max_chars=FAST_ROUTE_MAX_CHARS,
+    )
 
 
 def strong_providers_first(providers):
@@ -1431,10 +1428,14 @@ async def send_long_reply(message, answer):
         await message.reply_text(chunk)
 
 
-async def stream_reply_to_telegram(message, providers, messages, system_instruction, deadline=None):
+async def stream_reply_to_telegram(
+    message, providers, messages, system_instruction, deadline=None,
+    timeout_seconds=None,
+):
     """Reuse the placeholder for the answer, including terminal provider errors."""
+    timeout_seconds = timeout_seconds or REPLY_TIMEOUT_SECONDS
     if deadline is None:
-        deadline = time.monotonic() + REPLY_TIMEOUT_SECONDS
+        deadline = time.monotonic() + timeout_seconds
     placeholder = await message.reply_text(STREAMING_PLACEHOLDER_TEXT)
     state = {"buffer": "", "shown": "", "last_edit": 0.0, "edit_uncertain": False}
     # The placeholder keeps moving until the first token lands, so a slow provider
@@ -1506,7 +1507,7 @@ async def stream_reply_to_telegram(message, providers, messages, system_instruct
             await asyncio.sleep(3)
             answer = await walk_providers(
                 providers, messages, system_instruction, on_delta,
-                deadline=time.monotonic() + REPLY_TIMEOUT_SECONDS,
+                deadline=time.monotonic() + timeout_seconds,
                 ignore_cooldown=True,
                 first_text_timeout=LAST_PROVIDER_FIRST_TEXT_TIMEOUT_SECONDS,
             )
@@ -2653,7 +2654,11 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
         logger.info("Route fast provider=%s chars=%d", reply_providers[0].name, len(prompt.strip()))
     reply_started = time.monotonic()
     answer = await stream_reply_to_telegram(
-        message, reply_providers, (history, prompt, media_items), system_instruction, deadline=deadline,
+        message, reply_providers, (history, prompt, media_items), system_instruction,
+        deadline=deadline,
+        timeout_seconds=(
+            reply_timeout_seconds(prompt, media_items) if deadline is None else None
+        ),
     )
     reply_seconds = time.monotonic() - reply_started
     if answer:
