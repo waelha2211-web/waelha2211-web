@@ -144,9 +144,22 @@ def has_visible_text(text):
 
 
 CONTINUATION_PROMPT = (
-    "أكمل الجواب السابق من حيث توقف تماماً، دون إعادة أي جزء منه ودون مقدمة، "
-    "واختم بخلاصة واضحة حتى يكتمل الجواب."
+    "أكمل الجواب السابق من حيث توقف تماماً، دون إعادة أي جزء منه ودون مقدمة "
+    "ودون فتح نقاط جديدة. اختصر ما تبقى واختم الجواب كاملاً خلال 800 حرف "
+    "كحد أقصى، بخلاصة واضحة في النهاية."
 )
+
+
+def continuation_max_output_tokens(max_output_tokens):
+    """A continuation is a wrap-up, not a fresh full-size answer.
+
+    On 2026-12-23 each continuation round expanded the answer again at the
+    full 1024-token cap until the rounds ran out mid-thought, so wrap-ups
+    get a much smaller cap that forces the model to finish.
+    """
+    if not max_output_tokens:
+        return max_output_tokens
+    return min(384, max_output_tokens)
 
 
 def continuation_messages(messages, partial_answer):
