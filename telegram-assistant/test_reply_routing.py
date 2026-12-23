@@ -4,7 +4,9 @@ from reply_routing import (
     is_fast_route_message,
     is_heavy_message,
     reply_timeout_seconds,
+    reply_max_output_tokens,
     reply_timing_seconds,
+    telegram_edit_interval_seconds,
 )
 
 
@@ -77,6 +79,29 @@ class ReplyRoutingTests(unittest.TestCase):
             heavy_stall_timeout_seconds=60,
         )
         self.assertEqual(timing, (90, None, None))
+
+    def test_heavy_reply_output_is_capped(self):
+        self.assertEqual(
+            reply_max_output_tokens("حلّل هالفكرة", heavy_max_output_tokens=2048),
+            2048,
+        )
+        self.assertIsNone(
+            reply_max_output_tokens("مرحبا", heavy_max_output_tokens=2048)
+        )
+        self.assertIsNone(
+            reply_max_output_tokens(
+                "حلّل الصورة " * 40,
+                media_items=[object()],
+                heavy_max_output_tokens=2048,
+            )
+        )
+
+    def test_telegram_edit_pacing_eases_off(self):
+        self.assertEqual(telegram_edit_interval_seconds(0), 1.0)
+        self.assertEqual(telegram_edit_interval_seconds(29), 1.0)
+        self.assertEqual(telegram_edit_interval_seconds(30), 3.0)
+        self.assertEqual(telegram_edit_interval_seconds(119), 3.0)
+        self.assertEqual(telegram_edit_interval_seconds(120), 5.0)
 
     def test_disabled_fast_route_still_uses_280_heavy_threshold(self):
         self.assertFalse(is_heavy_message("أ" * 280, max_chars=0))

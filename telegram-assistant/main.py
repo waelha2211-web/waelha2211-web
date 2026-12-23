@@ -30,7 +30,9 @@ from reply_routing import (
     is_fast_route_message as _is_fast_route_message,
     is_heavy_message as _is_heavy_message,
     reply_timeout_seconds as _reply_timeout_seconds,
+    reply_max_output_tokens as _reply_max_output_tokens,
     reply_timing_seconds as _reply_timing_seconds,
+    telegram_edit_interval_seconds,
 )
 from webhook_settings import resolve_webhook_settings
 
@@ -440,6 +442,10 @@ HEAVY_STREAM_STALL_TIMEOUT_SECONDS = max(
     STREAM_STALL_TIMEOUT_SECONDS,
     positive_seconds("HEAVY_STREAM_STALL_TIMEOUT_SECONDS", 60),
 )
+# Without an output cap Nemotron generated for the full 240-second heavy
+# budget on 2026-12-23 and was cut off mid-answer. Cap heavy chat replies so
+# they finish inside the budget; site generation keeps its own uncapped path.
+HEAVY_REPLY_MAX_OUTPUT_TOKENS = positive_int("HEAVY_REPLY_MAX_OUTPUT_TOKENS", 2048)
 # Memory extraction is a background call with its own budget and its own provider
 # preference, so a slow memory answer can never slow down or cool down a reply.
 MEMORY_EXTRACTION_TIMEOUT_SECONDS = positive_seconds("MEMORY_EXTRACTION_TIMEOUT_SECONDS", 20)
@@ -739,14 +745,18 @@ async def create_gemini_interaction(client, timeout=None, **request):
     )
 
 
-def gemini_generation_config():
+def gemini_generation_config(max_output_tokens=None):
     level = os.getenv("GEMINI_THINKING_LEVEL", "MINIMAL").strip().upper()
     if level in ("", "OFF", "NONE"):
-        return {"thinking_config": {"thinking_budget": 0}}
-    return {"thinking_config": {"thinking_level": level}}
+        config = {"thinking_config": {"thinking_budget": 0}}
+    else:
+        config = {"thinking_config": {"thinking_level": level}}
+    if max_output_tokens:
+        config["max_output_tokens"] = max_output_tokens
+    return config
 
 
-async def gemini_fragments(provider, model, messages, system_instruction, request_timeout=None):
+async def gemini_fragments(provider, model, messages, system_instruction, request_timeout=None, max_output_tokens=None):
     http_timeout = (
         None if request_timeout is None
         else httpx.Timeout(request_timeout, connect=4)
@@ -755,7 +765,7 @@ async def gemini_fragments(provider, model, messages, system_instruction, reques
         "model": model,
         "input": build_conversation_turns(*budgeted_messages(provider.name, messages)),
         "system_instruction": instruction_for(provider.name, system_instruction),
-        "generation_config": gemini_generation_config(),
+        "generation_config": gemini_generation_config(max_output_tokens),
     }
     client = provider.client
     can_stream = callable(getattr(getattr(getattr(client, "aio", None), "interactions", None), "create", None))
@@ -835,6 +845,15 @@ def reply_timing_seconds(prompt, media_items=None):
         heavy_first_text_timeout_seconds=HEAVY_FIRST_TEXT_TIMEOUT_SECONDS,
         normal_stall_timeout_seconds=STREAM_STALL_TIMEOUT_SECONDS,
         heavy_stall_timeout_seconds=HEAVY_STREAM_STALL_TIMEOUT_SECONDS,
+        max_chars=FAST_ROUTE_MAX_CHARS,
+    )
+
+
+def reply_max_output_tokens(prompt, media_items=None):
+    return _reply_max_output_tokens(
+        prompt,
+        media_items,
+        heavy_max_output_tokens=HEAVY_REPLY_MAX_OUTPUT_TOKENS,
         max_chars=FAST_ROUTE_MAX_CHARS,
     )
 
@@ -968,7 +987,7 @@ def openai_options(provider, model):
     return {}
 
 
-async def openai_fragments(provider, model, messages, system_instruction, request_timeout=None):
+async def openai_fragments(provider, model, messages, system_instruction, request_timeout=None, max_output_tokens=None):
     client = provider.client
     if request_timeout is not None and hasattr(client, "with_options"):
         # The shared client timeout (30s) would kill a slow page generation
@@ -976,10 +995,18 @@ async def openai_fragments(provider, model, messages, system_instruction, reques
         client = client.with_options(
             timeout=httpx.Timeout(request_timeout, connect=4)
         )
-    stream = await client.chat.completions.create(
-        model=model, messages=openai_messages(provider, messages, system_instruction),
-        stream=True, **openai_options(provider, model),
-    )
+    request = {
+        "model": model,
+        "messages": openai_messages(provider, messages, system_instruction),
+        "stream": True,
+        **openai_options(provider, model),
+    }
+    if max_output_tokens:
+        max_tokens_param = (
+            "max_completion_tokens" if provider.name == "groq" else "max_tokens"
+        )
+        request[max_tokens_param] = max_output_tokens
+    stream = await client.chat.completions.create(**request)
     finished = False
     async with stream:
         async for chunk in stream:
@@ -1058,7 +1085,7 @@ def log_model_stall(provider_name, model, silence_ms):
     )
 
 
-async def stream_reply(provider, messages, system_instruction, on_delta, *, deadline=None, first_text_timeout=None, stall_timeout=None, request_timeout=None):
+async def stream_reply(provider, messages, system_instruction, on_delta, *, deadline=None, first_text_timeout=None, stall_timeout=None, request_timeout=None, max_output_tokens=None):
     """Yield visible fragments only. The optional callback streams them to Telegram."""
     if deadline is None:
         deadline = time.monotonic() + REPLY_TIMEOUT_SECONDS
@@ -1070,9 +1097,9 @@ async def stream_reply(provider, messages, system_instruction, on_delta, *, dead
     for index, model in enumerate(models):
         started = time.monotonic()
         fragments = (
-            gemini_fragments(provider, model, messages, system_instruction, request_timeout)
+            gemini_fragments(provider, model, messages, system_instruction, request_timeout, max_output_tokens)
             if provider.name == "gemini"
-            else openai_fragments(provider, model, messages, system_instruction, request_timeout)
+            else openai_fragments(provider, model, messages, system_instruction, request_timeout, max_output_tokens)
         )
         first_deadline = model_first_text_deadline(first_text_deadline, deadline, index, first_text_timeout)
         emitted = False
@@ -1163,7 +1190,7 @@ def log_prompt_size(provider_name, messages, system_instruction):
     )
 
 
-async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None, ignore_cooldown=False, first_text_timeout=None, stall_timeout=None, request_timeout=None):
+async def walk_providers(providers, messages, system_instruction, on_delta=None, *, memory=False, deadline=None, ignore_cooldown=False, first_text_timeout=None, stall_timeout=None, request_timeout=None, max_output_tokens=None):
     """Try eligible providers in order. Never mix text from different providers."""
     statuses = []
     if deadline is None:
@@ -1200,6 +1227,7 @@ async def walk_providers(providers, messages, system_instruction, on_delta=None,
                     provider, messages, system_instruction, on_delta,
                     deadline=deadline, first_text_timeout=budget,
                     stall_timeout=stall_timeout, request_timeout=request_timeout,
+                    max_output_tokens=max_output_tokens,
                 )
                 async with aclosing(stream):
                     async for fragment in stream:
@@ -1404,7 +1432,11 @@ async def safe_edit_message(telegram_message, text):
     return await _edit_text_with_retry(telegram_message, text) in ("ok", "unchanged")
 
 
-async def safe_edit_final_answer(telegram_message, text):
+async def safe_edit_message_status(telegram_message, text):
+    return await _edit_text_with_retry(telegram_message, text)
+
+
+async def safe_edit_final_answer_status(telegram_message, text):
     """Show the finished answer with markdown, falling back to plain text.
 
     Streaming edits stay plain on purpose: a partial answer usually has an unclosed
@@ -1413,14 +1445,18 @@ async def safe_edit_final_answer(telegram_message, text):
     same answer goes out as plain text with the markers removed.
     """
     status = await _edit_text_with_retry(telegram_message, text, TELEGRAM_MARKDOWN_PARSE_MODE)
-    if status in ("ok", "unchanged"):
-        return True
+    if status in ("ok", "unchanged", "rate_limited"):
+        return status
     if status != "parse_rejected":
-        return False
+        return status
     # Plain text carries no entities, so this retry cannot be refused for parsing.
     plain = strip_markdown_markers(text)
     log_markdown_fallback()
-    return await _edit_text_with_retry(telegram_message, plain) in ("ok", "unchanged")
+    return await _edit_text_with_retry(telegram_message, plain)
+
+
+async def safe_edit_final_answer(telegram_message, text):
+    return await safe_edit_final_answer_status(telegram_message, text) in ("ok", "unchanged")
 
 
 async def reply_with_markdown(telegram_message, text):
@@ -1459,13 +1495,18 @@ async def send_long_reply(message, answer):
 async def stream_reply_to_telegram(
     message, providers, messages, system_instruction, deadline=None,
     timeout_seconds=None, first_text_timeout=None, stall_timeout=None,
+    max_output_tokens=None,
 ):
     """Reuse the placeholder for the answer, including terminal provider errors."""
     timeout_seconds = timeout_seconds or REPLY_TIMEOUT_SECONDS
     if deadline is None:
         deadline = time.monotonic() + timeout_seconds
     placeholder = await message.reply_text(STREAMING_PLACEHOLDER_TEXT)
-    state = {"buffer": "", "shown": "", "last_edit": 0.0, "edit_uncertain": False}
+    stream_started = time.monotonic()
+    state = {
+        "buffer": "", "shown": "", "last_edit": 0.0,
+        "edit_uncertain": False, "edit_not_before": 0.0,
+    }
     # The placeholder keeps moving until the first token lands, so a slow provider
     # reads as work in progress instead of a stuck message.
     first_text_seen = asyncio.Event()
@@ -1499,8 +1540,12 @@ async def stream_reply_to_telegram(
         if not first_text_seen.is_set():
             first_text_seen.set()
         now = time.monotonic()
-        # The first visible text goes up immediately; only later edits are throttled.
-        if state["shown"] and now - state["last_edit"] < TELEGRAM_EDIT_INTERVAL_SECONDS:
+        # The first visible text goes up immediately; later edits ease off
+        # during a long reply so Telegram flood control does not freeze them.
+        edit_interval = telegram_edit_interval_seconds(now - stream_started)
+        if now < state["edit_not_before"]:
+            return
+        if state["shown"] and now - state["last_edit"] < edit_interval:
             return
         text = state["buffer"].strip()
         if not text or text == state["shown"] or len(text) > TELEGRAM_MESSAGE_LIMIT:
@@ -1510,8 +1555,17 @@ async def stream_reply_to_telegram(
             return
         state["last_edit"] = now
         try:
-            if await asyncio.wait_for(safe_edit_message(placeholder, text), timeout=min(time_left, 4)):
+            edit_status = await asyncio.wait_for(
+                safe_edit_message_status(placeholder, text),
+                timeout=min(time_left, 4),
+            )
+            if edit_status in ("ok", "unchanged"):
                 state["shown"] = text
+                state["edit_uncertain"] = False
+            elif edit_status == "rate_limited":
+                # Definitely not applied; back off instead of retrying every
+                # second and extending the flood-control window.
+                state["edit_not_before"] = now + 10
                 state["edit_uncertain"] = False
             else:
                 state["edit_uncertain"] = True
@@ -1527,6 +1581,7 @@ async def stream_reply_to_telegram(
                 deadline=deadline,
                 first_text_timeout=first_text_timeout,
                 stall_timeout=stall_timeout,
+                max_output_tokens=max_output_tokens,
             )
         except NoProvidersAvailable as first_error:
             if first_error.status != 503 or state["buffer"]:
@@ -1547,6 +1602,7 @@ async def stream_reply_to_telegram(
                     first_text_timeout or 0,
                 ),
                 stall_timeout=stall_timeout,
+                max_output_tokens=max_output_tokens,
             )
     except NoProvidersAvailable as error:
         save_answer = False
@@ -1565,15 +1621,36 @@ async def stream_reply_to_telegram(
     chunks = split_message_text(answer)
     first_chunk = chunks[0]
     # Respect the live edit throttle for the final edit as well.
-    wait_seconds = TELEGRAM_EDIT_INTERVAL_SECONDS - (time.monotonic() - state["last_edit"])
+    edit_interval = telegram_edit_interval_seconds(time.monotonic() - stream_started)
+    wait_seconds = max(
+        edit_interval - (time.monotonic() - state["last_edit"]),
+        state["edit_not_before"] - time.monotonic(),
+    )
     if wait_seconds > 0:
         await asyncio.sleep(wait_seconds)
     # This edit always runs, even when the stream already showed the same text: the
     # streamed edits are plain, and this is the one that carries the parse mode.
     # Telegram answers "not modified" when that text and its entities are on screen
     # already, and that counts as shown.
-    if not await safe_edit_final_answer(placeholder, first_chunk):
+    final_status = await safe_edit_final_answer_status(placeholder, first_chunk)
+    for _ in range(3):
+        if final_status != "rate_limited":
+            break
+        await asyncio.sleep(5)
+        final_status = await safe_edit_final_answer_status(placeholder, first_chunk)
+    if final_status not in ("ok", "unchanged"):
         if state["shown"] or state["edit_uncertain"]:
+            if final_status == "rate_limited" and state["shown"] and not state["edit_uncertain"]:
+                # The final edit definitely did not land. Send only the part
+                # the user has not seen, so the answer still arrives complete.
+                continuation = (
+                    answer[len(state["shown"]):].strip()
+                    if answer.startswith(state["shown"])
+                    else answer
+                )
+                for chunk in split_message_text(continuation):
+                    await reply_with_markdown(message, chunk)
+                return answer if save_answer else ""
             # Leave the partial answer; never repost over text Telegram may show.
             return state["shown"] if save_answer and not state["edit_uncertain"] else ""
         if not await discard_message(placeholder):
@@ -2694,14 +2771,17 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
         timeout_seconds, first_text_timeout, stall_timeout = reply_timing_seconds(
             prompt, media_items
         )
+        max_output_tokens = reply_max_output_tokens(prompt, media_items)
     else:
         timeout_seconds = first_text_timeout = stall_timeout = None
+        max_output_tokens = None
     answer = await stream_reply_to_telegram(
         message, reply_providers, (history, prompt, media_items), system_instruction,
         deadline=deadline,
         timeout_seconds=timeout_seconds,
         first_text_timeout=first_text_timeout,
         stall_timeout=stall_timeout,
+        max_output_tokens=max_output_tokens,
     )
     reply_seconds = time.monotonic() - reply_started
     if answer:

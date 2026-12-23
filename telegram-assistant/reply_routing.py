@@ -91,3 +91,28 @@ def reply_timing_seconds(
             max(normal_stall_timeout_seconds, heavy_stall_timeout_seconds),
         )
     return normal_timeout_seconds, None, None
+
+
+def reply_max_output_tokens(prompt, media_items=None, *, heavy_max_output_tokens, max_chars=280):
+    """Output cap for heavy text replies; ``None`` keeps provider defaults.
+
+    Without a cap Nemotron can keep generating past the whole heavy-reply
+    deadline, so the user receives a cut-off stream instead of a complete
+    answer. Site generation does not use this helper and stays uncapped here.
+    """
+    if not media_items and is_heavy_message(prompt, max_chars):
+        return heavy_max_output_tokens
+    return None
+
+
+def telegram_edit_interval_seconds(elapsed_seconds):
+    """Streaming edit pacing that eases off during a long reply.
+
+    Editing once per second for minutes trips Telegram flood control; the
+    visible text still updates regularly, just less often as the reply runs.
+    """
+    if elapsed_seconds < 30:
+        return 1.0
+    if elapsed_seconds < 120:
+        return 3.0
+    return 5.0
