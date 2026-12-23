@@ -104,8 +104,8 @@ class ReplyRoutingTests(unittest.TestCase):
         result = with_heavy_reply_instruction({"gemini": "أ", "compact": "ب"})
         self.assertTrue(result["gemini"].startswith("أ"))
         self.assertTrue(result["compact"].startswith("ب"))
-        self.assertIn("2500 حرف", result["gemini"])
-        self.assertIn("2500 حرف", result["compact"])
+        self.assertIn("1800 حرف", result["gemini"])
+        self.assertIn("1800 حرف", result["compact"])
 
     def test_empty_provider_answer_is_not_visible(self):
         self.assertFalse(has_visible_text(""))
@@ -119,12 +119,12 @@ class ReplyRoutingTests(unittest.TestCase):
         )
         self.assertEqual(history[-2:], [("user", "حلّل كذا"), ("assistant", "بداية الجواب")])
         self.assertIn("أكمل الجواب السابق", prompt)
-        self.assertIn("800 حرف", prompt)
+        self.assertIn("500 حرف", prompt)
         self.assertIsNone(media)
 
     def test_continuation_is_a_small_wrap_up(self):
-        self.assertEqual(continuation_max_output_tokens(1024), 384)
-        self.assertEqual(continuation_max_output_tokens(256), 256)
+        self.assertEqual(continuation_max_output_tokens(640), 256)
+        self.assertEqual(continuation_max_output_tokens(128), 128)
         self.assertIsNone(continuation_max_output_tokens(None))
 
     def test_telegram_edit_pacing_eases_off(self):
