@@ -7,6 +7,7 @@ from reply_routing import (
     reply_max_output_tokens,
     reply_timing_seconds,
     telegram_edit_interval_seconds,
+    has_visible_text,
     with_heavy_reply_instruction,
 )
 
@@ -103,6 +104,12 @@ class ReplyRoutingTests(unittest.TestCase):
         self.assertTrue(result["compact"].startswith("ب"))
         self.assertIn("2500 حرف", result["gemini"])
         self.assertIn("2500 حرف", result["compact"])
+
+    def test_empty_provider_answer_is_not_visible(self):
+        self.assertFalse(has_visible_text(""))
+        self.assertFalse(has_visible_text("  \n "))
+        self.assertFalse(has_visible_text(None))
+        self.assertTrue(has_visible_text(" جواب "))
 
     def test_telegram_edit_pacing_eases_off(self):
         self.assertEqual(telegram_edit_interval_seconds(0), 1.0)
