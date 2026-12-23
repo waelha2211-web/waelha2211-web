@@ -33,6 +33,7 @@ from reply_routing import (
     reply_max_output_tokens as _reply_max_output_tokens,
     reply_timing_seconds as _reply_timing_seconds,
     telegram_edit_interval_seconds,
+    with_heavy_reply_instruction,
 )
 from webhook_settings import resolve_webhook_settings
 
@@ -2741,11 +2742,7 @@ async def ask_providers(update, context, prompt, media_items=None, *, deadline=N
     history = get_conversation_history(chat_id, user_id)
     system_instruction = build_system_instructions(user_id, chat_id)
     if not media_items and is_heavy_message(prompt):
-        system_instruction += (
-            "\n\nهذا رد محادثة ثقيل على تيليغرام: اكتب جواباً كاملاً ومختصراً "
-            "بحدود 2500 حرف عربي تقريباً، بعناوين ونقاط عملية دون إطالة أو تكرار، "
-            "واختم بخلاصة واضحة حتى لا ينقطع الرد قبل اكتماله."
-        )
+        system_instruction = with_heavy_reply_instruction(system_instruction)
 
     save_conversation_message(chat_id, user_id, "user", prompt)
     save_message(chat_id, "user", prompt)
