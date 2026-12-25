@@ -960,18 +960,26 @@ p { margin-top: 0; }
 @media (max-width: 760px) {
   html { scroll-padding-top: 152px; }
   .shell { width: min(100% - 28px, var(--shell)); }
-  .header { align-items: flex-start; flex-direction: column; gap: 10px; }
+  /* الهيدر يمتد بعرض الشاشة كاملاً على الموبايل بدل الانحصار داخل الحاوية */
+  .header {
+    align-items: flex-start; flex-direction: column; gap: 10px;
+    width: calc(100% + 28px); margin-inline: -14px; padding-inline: 14px;
+  }
   /* شريط التنقل على الموبايل: سطر واحد يُسحب أفقياً بدل الالتفاف لعدة صفوف */
   .nav {
     flex-wrap: nowrap;
     justify-content: flex-start;
-    width: 100%;
+    /* حشوة داخلية واسعة حتى لا يقصّ التمرير توهج الكبسولة النشطة لمستطيل،
+       وهوامش سالبة تعوّضها حتى يبقى موضع الشريط كما هو */
+    width: calc(100% + 16px);
+    margin: -7px -8px -6px;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
     scroll-snap-type: x proximity;
+    scroll-padding-inline: 10px;
     gap: 8px;
-    padding: 3px 2px 6px;
+    padding: 10px 10px 12px;
   }
   .nav::-webkit-scrollbar { display: none; }
   /* كبسولات زجاجية بخط ذهبي رفيع ولمعة علوية، وأيقونة ذهبية صغيرة قبل كل اسم */
@@ -1000,7 +1008,8 @@ p { margin-top: 0; }
   .nav a[aria-current="page"] {
     color: #231a05; font-weight: 900; border-color: #ffe2a1;
     background: linear-gradient(150deg, #ffe9b8, #e7c476 55%, #c99b45);
-    box-shadow: 0 0 18px rgb(231 196 118 / 75%), inset 0 1px 0 rgb(255 255 255 / 50%);
+    /* توهج ناعم يتبع انحناء الكبسولة دون زوايا حادة أو امتداد فوق الجارة */
+    box-shadow: 0 3px 12px rgb(231 196 118 / 45%), inset 0 1px 0 rgb(255 255 255 / 50%);
   }
   .nav a[aria-current="page"]:nth-child(1)::before { background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27%235a430c%27%20stroke-width%3D%271.9%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%22M3%2011%2012%204l9%207%22%2F%3E%3Cpath%20d%3D%22M6%2010v9h12v-9%22%2F%3E%3C%2Fsvg%3E"); }
   .nav a[aria-current="page"]:nth-child(2)::before { background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27%235a430c%27%20stroke-width%3D%271.9%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%22M20%2014.5A8.5%208.5%200%201%201%209.5%204a7%207%200%200%200%2010.5%2010.5Z%22%2F%3E%3C%2Fsvg%3E"); }
@@ -1023,8 +1032,9 @@ p { margin-top: 0; }
 
 @media (max-width: 540px) {
   .shell { width: calc(100% - 24px); }
+  .header { width: calc(100% + 24px); margin-inline: -12px; padding-inline: 12px; }
   .brand-text small { display: none; }
-  .nav { width: 100%; }
+  .nav { width: calc(100% + 16px); }
   .nav a { flex: 0 0 auto; padding-inline: 12px; font-size: 13px; }
   .hero-copy { padding: 26px 21px; }
   .hero-actions .button { flex: 1 1 100%; }
