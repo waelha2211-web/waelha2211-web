@@ -131,7 +131,7 @@ button:focus-visible {
 .brand-photo {
   flex: none;
   object-fit: cover;
-  object-position: 56% 24%;
+  object-position: center;
   background: var(--panel-2);
 }
 .brand-text { line-height: 1.25; }
