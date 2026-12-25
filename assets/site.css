@@ -205,7 +205,10 @@ button:focus-visible {
 
 .main { padding: 38px 0 34px; }
 .footer {
-  padding: 36px 0 40px;
+  /* الفوتر يمتد بعرض الشاشة كاملاً مثل الهيدر، والمحتوى يبقى بمحاذاته الوسطية */
+  width: 100vw;
+  margin-inline: calc(50% - 50vw);
+  padding: 36px 18px 40px;
   border-top: 1px solid rgb(231 196 118 / 24%);
   background:
     linear-gradient(180deg, rgb(6 16 31 / 90%), rgb(6 16 31 / 80%)),
