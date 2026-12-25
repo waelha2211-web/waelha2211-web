@@ -1,5 +1,18 @@
 /* وائل — هوية «دمشقي ليلي»
-   نظام تصميم مشترك لكل صفحات الموقع، بلا مكتبات أو خطوط خارجية. */
+   نظام تصميم مشترك لكل صفحات الموقع، بلا مكتبات. خط قمرة لاسم الهيدر
+   مستضاف على دومين وائل نفسه، مع بديل خط نظام عند فشل التحميل. */
+@font-face {
+  font-family: "Qomra";
+  src: url("https://favicon.kharbashat.cv/fonts/qomra-regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Qomra";
+  src: url("https://favicon.kharbashat.cv/fonts/qomra-bold.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
 :root {
   color-scheme: dark;
   --bg: #06101f;
@@ -101,8 +114,20 @@ button:focus-visible {
   justify-content: space-between;
   gap: 20px;
   padding: 16px 0 14px;
-  border-bottom: 1px solid var(--line);
-  background: linear-gradient(180deg, rgb(6 16 31 / 94%), rgb(6 16 31 / 82%));
+  border-bottom: 1px solid rgb(231 196 118 / 22%);
+  /* لمسة خفيفة: تدرج كحلي وتوهج ذهبي مخفف ونجوم خفيفة جداً بلا صورة */
+  background:
+    radial-gradient(circle 1.2px at 12% 22%, rgb(255 233 184 / 45%) 98%, transparent),
+    radial-gradient(circle 1px at 28% 12%, rgb(255 255 255 / 38%) 98%, transparent),
+    radial-gradient(circle 1.4px at 46% 30%, rgb(231 196 118 / 40%) 98%, transparent),
+    radial-gradient(circle 1px at 63% 14%, rgb(255 255 255 / 32%) 98%, transparent),
+    radial-gradient(circle 1.2px at 78% 34%, rgb(255 233 184 / 42%) 98%, transparent),
+    radial-gradient(circle 1px at 90% 18%, rgb(255 255 255 / 35%) 98%, transparent),
+    radial-gradient(circle 1px at 36% 62%, rgb(231 196 118 / 24%) 98%, transparent),
+    radial-gradient(circle 1px at 70% 66%, rgb(255 255 255 / 22%) 98%, transparent),
+    radial-gradient(ellipse 15rem 8rem at 96% -18%, rgb(231 196 118 / 16%), transparent 62%),
+    radial-gradient(ellipse 16rem 7.5rem at 2% 118%, rgb(39 124 151 / 14%), transparent 65%),
+    linear-gradient(180deg, rgb(11 30 58 / 95%), rgb(6 16 31 / 90%));
   backdrop-filter: blur(14px);
 }
 
@@ -134,13 +159,19 @@ button:focus-visible {
   object-position: center;
   background: var(--panel-2);
 }
-.brand-text { line-height: 1.25; }
+.brand-text {
+  font-family: "Qomra", "Noto Sans Arabic", "Segoe UI", Tahoma, Arial, sans-serif;
+  font-size: 23px;
+  font-weight: 700;
+  line-height: 1.2;
+}
 .brand-text small {
   display: block;
-  margin-top: 2px;
-  color: var(--muted);
-  font-size: 11px;
-  font-weight: 600;
+  white-space: nowrap;
+  margin-top: 1px;
+  color: var(--gold);
+  font-size: 14.5px;
+  font-weight: 400;
 }
 
 .nav {
@@ -960,18 +991,26 @@ p { margin-top: 0; }
 @media (max-width: 760px) {
   html { scroll-padding-top: 152px; }
   .shell { width: min(100% - 28px, var(--shell)); }
-  .header { align-items: flex-start; flex-direction: column; gap: 10px; }
+  /* الهيدر يمتد بعرض الشاشة كاملاً على الموبايل بدل الانحصار داخل الحاوية */
+  .header {
+    align-items: flex-start; flex-direction: column; gap: 10px;
+    width: calc(100% + 28px); margin-inline: -14px; padding-inline: 14px;
+  }
   /* شريط التنقل على الموبايل: سطر واحد يُسحب أفقياً بدل الالتفاف لعدة صفوف */
   .nav {
     flex-wrap: nowrap;
     justify-content: flex-start;
-    width: 100%;
+    /* حشوة داخلية واسعة حتى لا يقصّ التمرير توهج الكبسولة النشطة لمستطيل،
+       وهوامش سالبة تعوّضها حتى يبقى موضع الشريط كما هو */
+    width: calc(100% + 16px);
+    margin: -7px -8px -6px;
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
     scroll-snap-type: x proximity;
+    scroll-padding-inline: 10px;
     gap: 8px;
-    padding: 3px 2px 6px;
+    padding: 10px 10px 12px;
   }
   .nav::-webkit-scrollbar { display: none; }
   /* كبسولات زجاجية بخط ذهبي رفيع ولمعة علوية، وأيقونة ذهبية صغيرة قبل كل اسم */
@@ -1000,7 +1039,8 @@ p { margin-top: 0; }
   .nav a[aria-current="page"] {
     color: #231a05; font-weight: 900; border-color: #ffe2a1;
     background: linear-gradient(150deg, #ffe9b8, #e7c476 55%, #c99b45);
-    box-shadow: 0 0 18px rgb(231 196 118 / 75%), inset 0 1px 0 rgb(255 255 255 / 50%);
+    /* توهج ناعم يتبع انحناء الكبسولة دون زوايا حادة أو امتداد فوق الجارة */
+    box-shadow: 0 3px 12px rgb(231 196 118 / 45%), inset 0 1px 0 rgb(255 255 255 / 50%);
   }
   .nav a[aria-current="page"]:nth-child(1)::before { background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27%235a430c%27%20stroke-width%3D%271.9%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%22M3%2011%2012%204l9%207%22%2F%3E%3Cpath%20d%3D%22M6%2010v9h12v-9%22%2F%3E%3C%2Fsvg%3E"); }
   .nav a[aria-current="page"]:nth-child(2)::before { background-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2024%2024%27%20fill%3D%27none%27%20stroke%3D%27%235a430c%27%20stroke-width%3D%271.9%27%20stroke-linecap%3D%27round%27%20stroke-linejoin%3D%27round%27%3E%3Cpath%20d%3D%22M20%2014.5A8.5%208.5%200%201%201%209.5%204a7%207%200%200%200%2010.5%2010.5Z%22%2F%3E%3C%2Fsvg%3E"); }
@@ -1023,8 +1063,10 @@ p { margin-top: 0; }
 
 @media (max-width: 540px) {
   .shell { width: calc(100% - 24px); }
-  .brand-text small { display: none; }
-  .nav { width: 100%; }
+  .header { width: calc(100% + 24px); margin-inline: -12px; padding-inline: 12px; }
+  .brand-text { font-size: 21px; }
+  .brand-text small { font-size: 13.5px; }
+  .nav { width: calc(100% + 16px); }
   .nav a { flex: 0 0 auto; padding-inline: 12px; font-size: 13px; }
   .hero-copy { padding: 26px 21px; }
   .hero-actions .button { flex: 1 1 100%; }
