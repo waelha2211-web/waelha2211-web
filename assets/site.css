@@ -1,5 +1,18 @@
 /* وائل — هوية «دمشقي ليلي»
-   نظام تصميم مشترك لكل صفحات الموقع، بلا مكتبات أو خطوط خارجية. */
+   نظام تصميم مشترك لكل صفحات الموقع، بلا مكتبات. خط قمرة لاسم الهيدر
+   مستضاف على دومين وائل نفسه، مع بديل خط نظام عند فشل التحميل. */
+@font-face {
+  font-family: "Qomra";
+  src: url("https://favicon.kharbashat.cv/fonts/qomra-regular.woff2") format("woff2");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Qomra";
+  src: url("https://favicon.kharbashat.cv/fonts/qomra-bold.woff2") format("woff2");
+  font-weight: 700;
+  font-display: swap;
+}
 :root {
   color-scheme: dark;
   --bg: #06101f;
@@ -146,13 +159,19 @@ button:focus-visible {
   object-position: center;
   background: var(--panel-2);
 }
-.brand-text { line-height: 1.25; }
+.brand-text {
+  font-family: "Qomra", "Noto Sans Arabic", "Segoe UI", Tahoma, Arial, sans-serif;
+  font-size: 23px;
+  font-weight: 700;
+  line-height: 1.2;
+}
 .brand-text small {
   display: block;
-  margin-top: 2px;
-  color: var(--muted);
-  font-size: 11px;
-  font-weight: 600;
+  white-space: nowrap;
+  margin-top: 1px;
+  color: var(--gold);
+  font-size: 14.5px;
+  font-weight: 400;
 }
 
 .nav {
@@ -1045,7 +1064,8 @@ p { margin-top: 0; }
 @media (max-width: 540px) {
   .shell { width: calc(100% - 24px); }
   .header { width: calc(100% + 24px); margin-inline: -12px; padding-inline: 12px; }
-  .brand-text small { display: none; }
+  .brand-text { font-size: 21px; }
+  .brand-text small { font-size: 13.5px; }
   .nav { width: calc(100% + 16px); }
   .nav a { flex: 0 0 auto; padding-inline: 12px; font-size: 13px; }
   .hero-copy { padding: 26px 21px; }
