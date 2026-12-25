@@ -205,8 +205,11 @@ button:focus-visible {
 
 .main { padding: 38px 0 34px; }
 .footer {
-  padding: 24px 0 32px;
-  border-top: 1px solid var(--line);
+  padding: 36px 0 40px;
+  border-top: 1px solid rgb(231 196 118 / 24%);
+  background:
+    linear-gradient(180deg, rgb(6 16 31 / 90%), rgb(6 16 31 / 80%)),
+    url("https://favicon.kharbashat.cv/images/footer-pattern-v1.svg") center / 190px auto repeat;
   color: var(--muted);
   text-align: center;
   font-size: 13px;
@@ -323,11 +326,19 @@ p { margin-top: 0; }
   gap: 20px;
   align-items: stretch;
 }
+/* بنر دمشقي ليلي خلف قسم الترحيب بالرئيسية فقط، مع تعتيم وإطار ذهبي خفيف */
 .hero-copy {
   position: relative;
   overflow: hidden;
   padding: clamp(28px, 5vw, 52px);
+  background:
+    linear-gradient(180deg, rgb(6 16 31 / 62%), rgb(6 16 31 / 88%) 78%),
+    url("https://favicon.kharbashat.cv/images/damascus-banner-v1.webp") center 38% / cover no-repeat;
+  border-color: rgb(231 196 118 / 35%);
 }
+.hero-copy .lead { color: #e6eef9; text-shadow: 0 1px 8px rgb(0 0 0 / 55%); }
+.hero-copy h1, .hero-copy .role { text-shadow: 0 2px 14px rgb(0 0 0 / 60%); }
+.hero-copy .hero-points { color: #c7d6e8; text-shadow: 0 1px 8px rgb(0 0 0 / 55%); }
 .hero-copy::after {
   content: "✦";
   position: absolute;
@@ -403,7 +414,22 @@ p { margin-top: 0; }
 .profile-card p { position: relative; margin: 0; color: var(--muted); }
 .profile-card .chip-list { position: relative; justify-content: center; margin-top: 18px; }
 
-.section { margin-top: clamp(44px, 7vw, 72px); }
+.section { position: relative; margin-top: clamp(44px, 7vw, 72px); }
+/* فاصل زخرفي هادئ بين أقسام الرئيسية */
+.section[id]::before {
+  content: "";
+  position: absolute;
+  top: calc(-1 * clamp(22px, 3.5vw, 36px) - 13px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(430px, 82%);
+  height: 26px;
+  background: url("https://favicon.kharbashat.cv/images/footer-pattern-v1.svg") center / 150px auto repeat-x;
+  opacity: .72;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 18%, #000 82%, transparent);
+  pointer-events: none;
+}
 .section-head {
   display: flex;
   align-items: end;
