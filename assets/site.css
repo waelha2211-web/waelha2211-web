@@ -961,7 +961,19 @@ p { margin-top: 0; }
   html { scroll-padding-top: 152px; }
   .shell { width: min(100% - 28px, var(--shell)); }
   .header { align-items: flex-start; flex-direction: column; gap: 10px; }
-  .nav { justify-content: flex-start; }
+  /* شريط التنقل على الموبايل: سطر واحد يُسحب أفقياً بدل الالتفاف لعدة صفوف */
+  .nav {
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    scroll-snap-type: x proximity;
+    padding-bottom: 2px;
+  }
+  .nav::-webkit-scrollbar { display: none; }
+  .nav a { flex: 0 0 auto; white-space: nowrap; scroll-snap-align: start; }
   .main { padding-top: 28px; }
   .hero, .about-grid, .projects-grid { grid-template-columns: 1fr; }
   .profile-card { padding-block: 28px; }
@@ -974,7 +986,7 @@ p { margin-top: 0; }
   .shell { width: calc(100% - 24px); }
   .brand-text small { display: none; }
   .nav { width: 100%; }
-  .nav a { flex: 1 1 auto; justify-content: center; padding-inline: 9px; font-size: 12.5px; }
+  .nav a { flex: 0 0 auto; padding-inline: 12px; font-size: 13px; }
   .hero-copy { padding: 26px 21px; }
   .hero-actions .button { flex: 1 1 100%; }
   .journey, .skills-grid { grid-template-columns: 1fr; }
