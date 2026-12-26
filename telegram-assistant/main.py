@@ -44,11 +44,14 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-4-hydrogen")
-GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.8-flash")
-# Small fast model used only for structured memory extraction. It defaults to the
-# fallback model, so the bot works without any extra configuration.
-MEMORY_MODEL = os.getenv("MEMORY_MODEL") or GEMINI_FALLBACK_MODEL
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+# No second Gemini model by default: when Flash is pressured, a heavy fallback
+# only delays the walk to the other providers by a full first-text budget.
+# Set GEMINI_FALLBACK_MODEL explicitly to opt back into a second model.
+GEMINI_FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "")
+# Small fast model used only for structured memory extraction. It defaults to
+# the primary model, so the bot works without any extra configuration.
+MEMORY_MODEL = os.getenv("MEMORY_MODEL") or GEMINI_MODEL
 SYSTEM_PROMPT = os.getenv(
     "SYSTEM_PROMPT",
     "أنت مساعد ذكي وودود. أجب بلغة المستخدم وبأسلوب واضح ومفيد.",
@@ -483,11 +486,17 @@ STRONG_PROVIDER_NAMES = ("nvidia", "openrouter")
 DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,cohere,nvidia,openrouter"
 RATE_LIMIT_ANSWER_TEXT = (
     "وصلنا مؤقتاً لحدّ الطلبات أو الحصة المجانية عند مزوّدي الذكاء الاصطناعي. "
-    "جرّب بعد شوي؛ ما في داعي تعيد إرسال الملف إذا كنت أرسلته."
+    "جرّب تبعت رسالتك مرة تانية بعد شوي."
 )
 UNAVAILABLE_ANSWER_TEXT = (
     "مزوّدو الذكاء الاصطناعي عليهم ضغط حالياً ولم يستجب أيٌّ منهم. "
     "جرّب بعد دقيقة أو دقيقتين."
+)
+# Photos and PDF uploads are Gemini-only, so their failure gets its own honest
+# wording instead of the generic all-providers text.
+MEDIA_UNAVAILABLE_TEXT = (
+    "الصور وملفات PDF بتتعالج حالياً عبر Gemini فقط، والخدمة عليها ضغط "
+    "مؤقت هلق. ابعت سؤالك كنص أو أعد إرسال الملف بعد شوي."
 )
 
 
@@ -1699,7 +1708,9 @@ async def stream_reply_to_telegram(
                 break
     except NoProvidersAvailable as error:
         save_answer = False
-        if error.status == 429:
+        if messages[2] and error.status in (429, 503):
+            answer = MEDIA_UNAVAILABLE_TEXT
+        elif error.status == 429:
             answer = RATE_LIMIT_ANSWER_TEXT
         elif error.status == 503:
             answer = UNAVAILABLE_ANSWER_TEXT
@@ -4253,6 +4264,13 @@ async def handle_photo_message(update: Update, context: ContextTypes.DEFAULT_TYP
     if not update.message or not update.message.photo or not update.effective_chat or not update.effective_user:
         return
     await context.bot.send_chat_action(chat_id=update.effective_chat.id, action="typing")
+    provider = next(
+        (p for p in context.application.bot_data["providers"] if p.name == "gemini"),
+        None,
+    )
+    if provider is None or provider.cool_until > time.monotonic():
+        await update.message.reply_text(MEDIA_UNAVAILABLE_TEXT)
+        return
     try:
         photo = update.message.photo[-1]
         telegram_file = await context.bot.get_file(photo.file_id)
@@ -4323,9 +4341,7 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
             if provider is None:
                 raise NoProvidersAvailable("not_configured")
             if provider.cool_until > time.monotonic():
-                await update.message.reply_text(
-                    RATE_LIMIT_ANSWER_TEXT if provider.cool_status == 429 else UNAVAILABLE_ANSWER_TEXT
-                )
+                await update.message.reply_text(MEDIA_UNAVAILABLE_TEXT)
                 return
             started = time.monotonic()
             deadline = started + REPLY_TIMEOUT_SECONDS
@@ -4344,7 +4360,7 @@ async def handle_document_message(update: Update, context: ContextTypes.DEFAULT_
                     logger.warning("Provider %s status=%s latency_ms=%d", provider.name, status, (time.monotonic() - started) * 1000)
                     combined = combined_provider_status([status])
                     if combined in (429, 503):
-                        await update.message.reply_text(RATE_LIMIT_ANSWER_TEXT if combined == 429 else UNAVAILABLE_ANSWER_TEXT)
+                        await update.message.reply_text(MEDIA_UNAVAILABLE_TEXT)
                         return
                     raise NoProvidersAvailable(combined) from None
             media = [{"type": "document", "uri": uploaded.uri, "mime_type": uploaded.mime_type or "application/pdf"}]
