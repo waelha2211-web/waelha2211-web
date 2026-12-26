@@ -99,11 +99,12 @@ NVIDIA Nemotron 3 Ultra المباشر (اختياري، مجاني لمن يس�
 انسخ الإعدادات التي تحتاجها إلى `.env` أو إلى تبويب Environment في Render. اترك بيانات المزوّدين غير المرغوبين فارغة:
 
 ```dotenv
-# المزوّد الأساسي ونموذجاه للردّ. استخراج الذاكرة على Gemini يستخدم MEMORY_MODEL،
-# أو GEMINI_FALLBACK_MODEL إذا لم تضبطه.
+# المزوّد الأساسي ونموذجه للردّ. استخراج الذاكرة على Gemini يستخدم MEMORY_MODEL،
+# أو GEMINI_MODEL إذا لم تضبطه. لا نموذج Gemini ثانٍ افتراضياً حتى لا يبطّئ
+# التحويل لبقية المزوّدين عند الضغط؛ GEMINI_FALLBACK_MODEL اختياري لمن يريده.
 # GEMINI_API_KEY=
-# GEMINI_MODEL=gemini-4-hydrogen
-# GEMINI_FALLBACK_MODEL=gemini-3.8-flash
+# GEMINI_MODEL=gemini-3.8-flash
+# GEMINI_FALLBACK_MODEL=
 # MEMORY_MODEL=gemini-3.8-flash
 
 # Cloudflare Workers AI: معرّف الحساب (32 رمزاً سداسياً) وتوكن بصلاحية Workers AI.
@@ -139,7 +140,7 @@ NVIDIA Nemotron 3 Ultra المباشر (اختياري، مجاني لمن يس�
 # OPENROUTER_MODELS=nvidia/nemotron-3-ultra-550b-a55b:free
 
 # الترتيب وأزمنة الانتظار بالثواني.
-# PROVIDER_ORDER=gemini,cloudflare,ifm,groq,nvidia,openrouter
+# PROVIDER_ORDER=gemini,cloudflare,ifm,groq,cohere,nvidia,openrouter
 # PROVIDER_COOLDOWN_SECONDS=60
 # FIRST_TEXT_TIMEOUT_SECONDS=20
 
