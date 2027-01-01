@@ -4,13 +4,14 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("family-finance-bot")
 from datetime import time
 from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, KeyboardButton,
-                    BotCommand, BotCommandScopeChat)
+                    BotCommand, BotCommandScopeChat, WebAppInfo)
 from telegram import InlineKeyboardButton as _IKB
 from telegram.error import BadRequest
 from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
                           CallbackQueryHandler, ConversationHandler, ContextTypes, TypeHandler, filters)
 from core import DB, report, parse_quick, parse_multi, extract_amount, normalize_misheard, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, AR_DIGITS, AR_NAMES, ar_name, fmt_syp, fmt_usd, TZ, now
 from webhook_settings import resolve_webhook_settings
+from miniapp_token import make_miniapp_url
 
 def InlineKeyboardButton(text, callback_data=None, style=None, **kw):
     """زر ملوّن تلقائياً: تأكيد أخضر، حذف/إلغاء أحمر، والباقي أزرق."""
@@ -59,6 +60,35 @@ MENU = ReplyKeyboardMarkup(
 DAUGHTER_MENU = ReplyKeyboardMarkup(
     [[_kb("💸 صرفت", "primary"), _kb("👛 رصيدي وحركاتي", "success")],
      [_kb("↩️ تراجع", "danger"), _kb("❓ مساعدة", "primary")]], resize_keyboard=True)
+# لوحة العائلة (Mini App): تظهر بس إذا MINIAPP_SECRET مضبوط،
+# والرابط موقّع بسر مشترك مع Cloudflare Worker، صالح 30 يوماً
+# ويتجدد مع كل قائمة. بدون السر البوت بيشتغل متل قبل تماماً.
+MINIAPP_SECRET = os.getenv("MINIAPP_SECRET", "").strip()
+MINIAPP_URL = os.getenv("MINIAPP_URL", "https://finance.kharbashat.cv").strip()
+
+def _miniapp_button(user_id, role, name, label):
+    url = make_miniapp_url(MINIAPP_URL, user_id, role, name, MINIAPP_SECRET)
+    return KeyboardButton(label, web_app=WebAppInfo(url=url))
+
+def menu_for(user_id, name=""):
+    rows = [list(r) for r in MENU.keyboard]
+    if MINIAPP_SECRET and user_id:
+        rows.append([_miniapp_button(user_id, "parent", name, "📊 لوحة العائلة")])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+def daughter_menu_for(user_id):
+    rows = [list(r) for r in DAUGHTER_MENU.keyboard]
+    if MINIAPP_SECRET and user_id:
+        rows.append([_miniapp_button(user_id, "daughter", DAUGHTER_NAME, "👛 لوحة محفظتي")])
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+def menu_of(update):
+    u = update.effective_user
+    return menu_for(u.id if u else 0, person(update) if u else "")
+
+def daughter_menu_of(update):
+    u = update.effective_user
+    return daughter_menu_for(u.id if u else 0)
 AMOUNT, CURRENCY, CATEGORY, NOTE = range(4)
 
 def allowed(update):
@@ -83,14 +113,14 @@ async def start(update, ctx):
         await update.message.reply_text(
             f"أهلاً {DAUGHTER_NAME} 👋\nهي محفظة مصروفك 👛\n"
             f"رصيدك هلأ: {fmt_syp(db.wallet_balance())}\n"
-            "لما تصرفي سجّلي من زر 💸 صرفت، وأنا بحسبلك كم باقي معك.", reply_markup=DAUGHTER_MENU)
+            "لما تصرفي سجّلي من زر 💸 صرفت، وأنا بحسبلك كم باقي معك.", reply_markup=daughter_menu_of(update))
         return
     if not await guard(update): return
     await update.message.reply_text(
         f"أهلاً {person(update)} 👋\nأنا دفتر مصاريف العائلة 💰\n"
         "سجّل كل ليرة بتدخل وبتخرج، وأنا بحسب وببعت تقارير يومية وأسبوعية وشهرية.\n\n"
         "✍️ إدخال سريع: اكتب «مصروف 500 أكل خبز» أو «دخل 100 دولار راتب»\n"
-        "أو استخدم الأزرار تحت 👇", reply_markup=MENU)
+        "أو استخدم الأزرار تحت 👇", reply_markup=menu_of(update))
 
 async def help_cmd(update, ctx):
     if is_daughter(update):
@@ -100,7 +130,7 @@ async def help_cmd(update, ctx):
             "• 👛 رصيدي وحركاتي: كم باقي معك وآخر حركاتك\n"
             "• ↩️ تراجع: بيحذف آخر صرف سجلتيه\n"
             "• لما أهلك يعطوك مصروف بيوصلك تنبيه وبينضاف لرصيدك تلقائياً 🎉",
-            reply_markup=DAUGHTER_MENU)
+            reply_markup=daughter_menu_of(update))
         return
     if not await guard(update): return
     await update.message.reply_text(
@@ -118,7 +148,7 @@ async def help_cmd(update, ctx):
         "• 🪙 الادخار: أهداف وحصالة بشريط تقدم\n"
         "• اكتب / لتطلعلك قائمة الأوامر كلها\n"
         "• التقارير التلقائية: كل يوم 9 المسا، وكل جمعة، وأول كل شهر — بتوصلك إنت وزوجتك 📬",
-        reply_markup=MENU)
+        reply_markup=menu_of(update))
 
 # ---------- تدفق الإدخال بالأزرار ----------
 async def begin_add(update, ctx, kind):
@@ -157,7 +187,7 @@ async def got_category(update, ctx):
 async def got_note(update, ctx):
     tx = ctx.user_data.get("tx")
     if not tx:
-        await update.message.reply_text("انقطعت الخطوة، بلّش من جديد من الأزرار 👇", reply_markup=MENU)
+        await update.message.reply_text("انقطعت الخطوة، بلّش من جديد من الأزرار 👇", reply_markup=menu_of(update))
         return ConversationHandler.END
     note = "" if update.message.text.strip() == "-" else update.message.text.strip()
     try:
@@ -179,9 +209,9 @@ async def cancel(update, ctx):
     for k in ("tx", "wallet", "rec", "goal", "voice_edit", "pending_voice"):
         ctx.user_data.pop(k, None)
     if is_daughter(update):
-        await update.message.reply_text("انلغت العملية 👍", reply_markup=DAUGHTER_MENU)
+        await update.message.reply_text("انلغت العملية 👍", reply_markup=daughter_menu_of(update))
     elif allowed(update):
-        await update.message.reply_text("انلغت العملية 👍", reply_markup=MENU)
+        await update.message.reply_text("انلغت العملية 👍", reply_markup=menu_of(update))
     else:
         await update.message.reply_text("🔒 هالبوت خاص بالعائلة بس.")
     return ConversationHandler.END
@@ -194,7 +224,7 @@ async def save_and_confirm(update, ctx, kind, amount, currency, category, note):
     icon = "🟢 دخل" if kind == "income" else "🔴 مصروف"
     await update.effective_message.reply_text(
         f"✅ تسجّل {icon}: {shown} (≈ {conv})\n{category}" + (f" — {note}" if note else "") +
-        f"\n👤 سجّلها: {person(update)}", reply_markup=MENU)
+        f"\n👤 سجّلها: {person(update)}", reply_markup=menu_of(update))
     # تنبيه للطرف التاني
     for uid in ALLOWED:
         if uid != update.effective_user.id:
@@ -222,19 +252,19 @@ async def _budget_alert(update, kind):
 # ---------- أوامر وأزرار ----------
 async def report_cmd(update, ctx, kind):
     if not await guard(update): return
-    await update.message.reply_text(report(db, kind), reply_markup=MENU)
+    await update.message.reply_text(report(db, kind), reply_markup=menu_of(update))
 async def rate_cmd(update, ctx):
     if not await guard(update): return
     if ctx.args and ctx.args[0].lower() == "auto":
         db.set_setting("usd_rate_auto", "1")
         await update_rate_job(ctx)
-        await update.message.reply_text(f"🔄 التحديث التلقائي شغال. سعر السوق هلأ: {db.rate:,.2f} ل.س جديدة/$", reply_markup=MENU)
+        await update.message.reply_text(f"🔄 التحديث التلقائي شغال. سعر السوق هلأ: {db.rate:,.2f} ل.س جديدة/$", reply_markup=menu_of(update))
         return
     if ctx.args:
         try:
             db.set_setting("usd_rate", float(ctx.args[0].replace(",", "")))
             db.set_setting("usd_rate_auto", "0")
-            await update.message.reply_text(f"✅ صار سعر الصرف: {db.rate:,.0f} ل.س/$ (يدوي — للتحديث التلقائي: /rate auto)", reply_markup=MENU)
+            await update.message.reply_text(f"✅ صار سعر الصرف: {db.rate:,.0f} ل.س/$ (يدوي — للتحديث التلقائي: /rate auto)", reply_markup=menu_of(update))
             return
         except ValueError: pass
     await update.message.reply_text(
@@ -261,7 +291,7 @@ async def fix_old_cmd(update, ctx):
     if not await guard(update): return
     n = db.old_scale_count()
     if not n:
-        await update.message.reply_text("✅ ما في حركات بالليرة القديمة، كلو مضبوط عالجديدة.", reply_markup=MENU)
+        await update.message.reply_text("✅ ما في حركات بالليرة القديمة، كلو مضبوط عالجديدة.", reply_markup=menu_of(update))
         return
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("✅ إي، حوّلها", callback_data="fixold:yes"),
                                 InlineKeyboardButton("❌ لأ", callback_data="fixold:no")]])
@@ -286,7 +316,7 @@ async def budget_cmd(update, ctx):
             db.set_setting("monthly_budget", budget)
             await update.message.reply_text(
                 f"🎯 ميزانية الشهر: {fmt_syp(budget)} جديدة (≈ {fmt_usd(budget / db.rate)})",
-                reply_markup=MENU)
+                reply_markup=menu_of(update))
             return
         except (ValueError, AssertionError): pass
     cur = float(db.get_setting("monthly_budget", "0") or 0)
@@ -299,9 +329,9 @@ async def undo_cmd(update, ctx):
     if gone:
         _, kind, amount, currency, category = gone
         shown = fmt_syp(amount) if currency == "SYP" else fmt_usd(amount)
-        await update.message.reply_text(f"↩️ انحذفت آخر حركة: {'دخل' if kind=='income' else 'مصروف'} {shown} {category}", reply_markup=MENU)
+        await update.message.reply_text(f"↩️ انحذفت آخر حركة: {'دخل' if kind=='income' else 'مصروف'} {shown} {category}", reply_markup=menu_of(update))
     else:
-        await update.message.reply_text("ما في حركات إلك لأتراجع عنها 🤷", reply_markup=MENU)
+        await update.message.reply_text("ما في حركات إلك لأتراجع عنها 🤷", reply_markup=menu_of(update))
 def tx_line(r):
     shown = fmt_syp(r["amount"]) if r["currency"] == "SYP" else fmt_usd(r["amount"])
     icon = "🟢" if r["kind"] == "income" else "🔴"
@@ -310,7 +340,7 @@ async def list_cmd(update, ctx):
     if not await guard(update): return
     rows = db.recent(10)
     if not rows:
-        await update.message.reply_text("ما في حركات مسجلة بعد 🤷", reply_markup=MENU); return
+        await update.message.reply_text("ما في حركات مسجلة بعد 🤷", reply_markup=menu_of(update)); return
     lines = ["🧾 آخر الحركات (الأحدث فوق):", ""]
     kb = []
     for i, r in enumerate(rows, 1):
@@ -348,7 +378,7 @@ async def edit_amount_text(update, ctx):
     text = update.message.text.strip()
     if text in ("إلغاء", "الغاء", "-"):
         ctx.user_data.pop("edit_tx", None)
-        await update.message.reply_text("انلغى التعديل 👍", reply_markup=MENU); return True
+        await update.message.reply_text("انلغى التعديل 👍", reply_markup=menu_of(update)); return True
     try:
         amount = float(text.replace(",", "").replace("٬", ""))
         assert amount > 0
@@ -358,13 +388,13 @@ async def edit_amount_text(update, ctx):
     old = db.get_tx(tx_id)
     new = db.update_amount(tx_id, amount)
     if new:
-        await update.message.reply_text(f"✏️ تعدّلت الحركة:\nقبل: {tx_line(old)}\nبعد: {tx_line(new)}", reply_markup=MENU)
+        await update.message.reply_text(f"✏️ تعدّلت الحركة:\nقبل: {tx_line(old)}\nبعد: {tx_line(new)}", reply_markup=menu_of(update))
         for uid in ALLOWED:
             if uid != update.effective_user.id:
                 try: await ctx.bot.send_message(uid, f"✏️ {person(update)} عدّل حركة: {tx_line(new)}")
                 except Exception: pass
     else:
-        await update.message.reply_text("هالحركة ما عادت موجودة 🤷", reply_markup=MENU)
+        await update.message.reply_text("هالحركة ما عادت موجودة 🤷", reply_markup=menu_of(update))
     return True
 async def export_cmd(update, ctx):
     if not await guard(update): return
@@ -425,13 +455,13 @@ async def quick_text(update, ctx):
         ctx.user_data.pop("pending_voice", None)
         if text.strip() == "إلغاء":
             await update.message.reply_text("انلغت 👍",
-                reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU); return
+                reply_markup=daughter_menu_of(update) if is_daughter(update) else menu_of(update)); return
         # النص المعدّل بيمر بنفس تأكيد الصوتي
         if is_daughter(update):
             found = extract_amount(normalize_misheard(text.translate(AR_DIGITS)))
             if not found:
                 ctx.user_data["voice_edit"] = True
-                await update.message.reply_text("ما لقيت مبلغ بالنص، جرّبي مرة تانية مثال: صرفت 50 قرطاسية (أو «إلغاء»)", reply_markup=DAUGHTER_MENU); return
+                await update.message.reply_text("ما لقيت مبلغ بالنص، جرّبي مرة تانية مثال: صرفت 50 قرطاسية (أو «إلغاء»)", reply_markup=daughter_menu_of(update)); return
             from core import guess_category
             amount = found[0]
             category = guess_category(text, wallet=True)
@@ -443,7 +473,7 @@ async def quick_text(update, ctx):
         parsed = parse_quick(text) or parse_quick("مصروف " + text)
         if not parsed:
             ctx.user_data["voice_edit"] = True
-            await update.message.reply_text("ما فهمت المبلغ من النص، جرّب مرة تانية: «صرفت 1300 محروقات» (أو «إلغاء»)", reply_markup=MENU); return
+            await update.message.reply_text("ما فهمت المبلغ من النص، جرّب مرة تانية: «صرفت 1300 محروقات» (أو «إلغاء»)", reply_markup=menu_of(update)); return
         kind, amount, currency, category, note = parsed
         ctx.user_data["pending_voice"] = {"text": text, "kind": kind, "amount": amount, "currency": currency, "category": category, "note": note}
         shown = fmt_syp(amount) if currency == "SYP" else fmt_usd(amount)
@@ -471,14 +501,14 @@ async def quick_text(update, ctx):
             await update.message.reply_text(
                 f"✅ تسجّل {len(rows)} صرف بمجموع {fmt_syp(total)}:\n" + "\n".join(lines)
                 + f"\n👛 باقي معك: {fmt_syp(bal)}" + extra,
-                reply_markup=batch_undo_kb(ctx, "wallet", ids) if len(ids) > 1 else DAUGHTER_MENU)
+                reply_markup=batch_undo_kb(ctx, "wallet", ids) if len(ids) > 1 else daughter_menu_of(update))
             for uid in ALLOWED:
                 try: await ctx.bot.send_message(uid, f"💸 {DAUGHTER_NAME} سجّلت {len(rows)} صرف بمجموع {fmt_syp(total)}\n👛 باقي معها: {fmt_syp(bal)}")
                 except Exception: pass
         else:
             await update.message.reply_text(
                 "استخدمي الأزرار تحت 👇 أو اكتبي صرفك أسطر، مثال:\nصرفت\n١٠٠ مواصلات\n١٥٠ تصوير",
-                reply_markup=DAUGHTER_MENU)
+                reply_markup=daughter_menu_of(update))
         return
     if not await guard(update): return
     if await edit_amount_text(update, ctx): return
@@ -493,7 +523,7 @@ async def quick_text(update, ctx):
             extra = f"\n⚠️ في {ignored_lines(text, rows)} سطر ما فهمته وما تسجّل، راجعه" if ignored_lines(text, rows) else ""
             await update.message.reply_text(
                 f"✅ تسجّل {len(rows)} حركة:\n" + "\n".join(lines) + extra,
-                reply_markup=batch_undo_kb(ctx, "tx", ids) if len(ids) > 1 else MENU)
+                reply_markup=batch_undo_kb(ctx, "tx", ids) if len(ids) > 1 else menu_of(update))
             for uid in ALLOWED:
                 if uid != update.effective_user.id:
                     try: await ctx.bot.send_message(uid, f"🔔 {person(update)} سجّل {len(rows)} حركة:\n" + "\n".join(lines))
@@ -504,7 +534,7 @@ async def quick_text(update, ctx):
         kind, amount, currency, category, note = parsed
         await save_and_confirm(update, ctx, kind, amount, currency, category, note)
     else:
-        await update.message.reply_text("🤔 ما فهمت عليك. جرّب: «مصروف 500 أكل» أو عدة أسطر:\nصرفت\n100 مواصلات\n150 تصوير", reply_markup=MENU)
+        await update.message.reply_text("🤔 ما فهمت عليك. جرّب: «مصروف 500 أكل» أو عدة أسطر:\nصرفت\n100 مواصلات\n150 تصوير", reply_markup=menu_of(update))
 
 
 # ---------- محفظة مصروف البنت ----------
@@ -539,7 +569,7 @@ async def wallet_list_cmd(update, ctx):
     if not (allowed(update) or is_daughter(update)):
         await update.message.reply_text("🔒 هالبوت خاص بالعائلة بس."); return
     if is_daughter(update):
-        await update.message.reply_text(await wallet_list_text(), reply_markup=DAUGHTER_MENU)
+        await update.message.reply_text(await wallet_list_text(), reply_markup=daughter_menu_of(update))
     else:
         await update.message.reply_text(await wallet_list_text(), reply_markup=wallet_delete_kb())
 async def wallet_delete_cb(update, ctx):
@@ -580,7 +610,7 @@ async def wallet_begin(update, ctx, mode):
 async def wallet_amount(update, ctx):
     if "wallet" not in ctx.user_data:
         await update.message.reply_text("انقطعت الخطوة، بلّش من جديد من الأزرار 👇",
-            reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU)
+            reply_markup=daughter_menu_of(update) if is_daughter(update) else menu_of(update))
         return ConversationHandler.END
     if "\n" in update.message.text.strip() or any(ch.isalpha() for ch in update.message.text):
         ctx.user_data.pop("wallet", None)
@@ -609,12 +639,12 @@ async def wallet_note(update, ctx):
     w = ctx.user_data.get("wallet")
     if not w:
         await update.message.reply_text("انقطعت الخطوة، بلّش من جديد من الأزرار 👇",
-            reply_markup=DAUGHTER_MENU if is_daughter(update) else MENU)
+            reply_markup=daughter_menu_of(update) if is_daughter(update) else menu_of(update))
         return ConversationHandler.END
     try:
         note = "" if update.message.text.strip() == "-" else update.message.text.strip()
         amount, category = w["amount"], w["category"]
-        menu = DAUGHTER_MENU if is_daughter(update) else MENU
+        menu = daughter_menu_of(update) if is_daughter(update) else menu_of(update)
         if w["mode"] == "topup":
             # إعادة المحاولة بعد فشل جزئي ما لازم تكرر مصروف العائلة
             tx_id = w.get("tx_id") or db.add("expense", amount, "SYP", f"👧 مصروف {DAUGHTER_NAME}", note, person(update), update.effective_user.id)
@@ -622,7 +652,7 @@ async def wallet_note(update, ctx):
             db.wallet_add("credit", amount, category, note, person(update), update.effective_user.id, tx_id=tx_id)
             await update.message.reply_text(
                 f"✅ عطيت {DAUGHTER_NAME} {fmt_syp(amount)} — تسجّل مصروف عائلة وانضاف لمحفظتها\n"
-                f"👛 صار رصيدها: {fmt_syp(db.wallet_balance())}", reply_markup=MENU)
+                f"👛 صار رصيدها: {fmt_syp(db.wallet_balance())}", reply_markup=menu_of(update))
             for uid in ALLOWED:
                 if uid != update.effective_user.id:
                     try: await ctx.bot.send_message(uid, f"🔔 {person(update)} عطى {DAUGHTER_NAME} مصروف {fmt_syp(amount)}" + (f" — {note}" if note else ""))
@@ -681,9 +711,9 @@ async def daughter_undo(update, ctx):
     if gone:
         await update.message.reply_text(
             f"↩️ انحذف آخر صرف: {fmt_syp(gone['amount'])} {gone['category']}\n👛 صار رصيدك: {fmt_syp(db.wallet_balance())}",
-            reply_markup=DAUGHTER_MENU)
+            reply_markup=daughter_menu_of(update))
     else:
-        await update.message.reply_text("ما في صرف مسجل إلك لأتراجع عنه 🤷", reply_markup=DAUGHTER_MENU)
+        await update.message.reply_text("ما في صرف مسجل إلك لأتراجع عنه 🤷", reply_markup=daughter_menu_of(update))
 
 
 # ---------- المصاريف المتكررة وتنبيه الاستحقاق ----------
@@ -747,7 +777,7 @@ async def recurring_kind(update, ctx):
     return R_NAME
 async def recurring_name(update, ctx):
     if "kind" not in ctx.user_data.get("rec", {}):
-        await update.message.reply_text("بلّش من زر 🔁 المتكررة 👇", reply_markup=MENU)
+        await update.message.reply_text("بلّش من زر 🔁 المتكررة 👇", reply_markup=menu_of(update))
         return ConversationHandler.END
     ctx.user_data["rec"]["name"] = update.message.text.strip()
     await update.message.reply_text("💵 قديش المبلغ؟ (مثال: 5000)")
@@ -806,7 +836,7 @@ async def recurring_day(update, ctx):
     if update.callback_query:
         await edit_cb(update.callback_query, text)
     else:
-        await update.message.reply_text(text, reply_markup=MENU)
+        await update.message.reply_text(text, reply_markup=menu_of(update))
     return ConversationHandler.END
 async def recurring_due_job(ctx):
     """تنبيه الاستحقاق: قبل بيومين أو يوم الاستحقاق أو إذا فات، مرة وحدة لكل استحقاق."""
@@ -875,7 +905,7 @@ async def goal_target(update, ctx):
         await update.message.reply_text("⚠️ اكتب رقم صحيح، مثال: 50000"); return G_TARGET
     name = ctx.user_data.pop("goal")["name"]
     db.goal_add(name, target)
-    await update.message.reply_text(f"✅ انعمل هدف ادخار:\n{goal_line(db.goals_list()[-1])}", reply_markup=MENU)
+    await update.message.reply_text(f"✅ انعمل هدف ادخار:\n{goal_line(db.goals_list()[-1])}", reply_markup=menu_of(update))
     return ConversationHandler.END
 async def goal_amount(update, ctx):
     try:
@@ -886,13 +916,13 @@ async def goal_amount(update, ctx):
     gid = ctx.user_data.pop("goal")["id"]
     g = db.goal_deposit(gid, amount)
     if not g:
-        await update.message.reply_text("هالهدف ما عاد موجود 🤷", reply_markup=MENU)
+        await update.message.reply_text("هالهدف ما عاد موجود 🤷", reply_markup=menu_of(update))
         return ConversationHandler.END
     db.add("expense", amount, "SYP", "🪙 ادخار", g["name"], person(update), update.effective_user.id)
     done = g["saved"] >= g["target"]
     await update.message.reply_text(
         f"💰 انحط {fmt_syp(amount)} بحصالة «{g['name']}»\n{goal_line(g)}" + ("\n🎉🎉 مبروك، كمل الهدف!" if done else ""),
-        reply_markup=MENU)
+        reply_markup=menu_of(update))
     for uid in ALLOWED:
         if uid != update.effective_user.id:
             try: await ctx.bot.send_message(uid, f"🪙 {person(update)} حط {fmt_syp(amount)} بحصالة «{g['name']}» — صارت {fmt_syp(g['saved'])} من {fmt_syp(g['target'])}")
@@ -1077,7 +1107,7 @@ async def evening_reminder_job(ctx):
     sent = 0
     for uid in ALLOWED:
         try:
-            await ctx.bot.send_message(uid, "🌙 ما سجلنا أي حركة اليوم. في مصروف أو دخل نسيانينه؟ سجّلوه قبل تقرير الـ9 👇", reply_markup=MENU)
+            await ctx.bot.send_message(uid, "🌙 ما سجلنا أي حركة اليوم. في مصروف أو دخل نسيانينه؟ سجّلوه قبل تقرير الـ9 👇", reply_markup=menu_for(uid, ar_name(NAMES.get(uid, ""))))
             sent += 1
         except Exception: pass
     if sent or not ALLOWED:
