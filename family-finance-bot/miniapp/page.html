@@ -133,7 +133,7 @@ section .card:nth-child(2){animation-delay:.07s}section .card:nth-child(3){anima
           <span class="row" style="gap:6px"><button class="pill on" data-morph="donut">دائرة</button><button class="pill" data-morph="bubbles">فقاعات</button></span>
         </div>
         <div class="row" id="donut" style="margin-top:14px;gap:14px"></div>
-        <div id="bubbles" hidden style="position:relative;height:200px;margin-top:8px"></div>
+        <div id="bubbles" hidden style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:center;margin-top:12px;padding:4px 2px"></div>
       </div>
       <div class="card" id="compare"></div>
       <div class="card" id="forecast"></div>
@@ -342,20 +342,19 @@ section .card:nth-child(2){animation-delay:.07s}section .card:nth-child(3){anima
       + '<text x="59" y="56" text-anchor="middle" fill="#f6efdb" font-size="16" font-weight="900">'+fmt(s.expense)+'</text>'
       + '<text x="59" y="72" text-anchor="middle" fill="#9fabcc" font-size="10">ل.س هالشهر</text></svg>'
       + '<div style="flex:1">'+(legend||'<div class="muted">ما في مصروف بعد</div>')+'</div>';
-    var pos=[[16,8],[128,34],[52,118],[196,124],[238,6],[150,128]];
     $('bubbles').innerHTML = cats.slice(0,6).map(function(c,i){
-      var size = 52 + Math.round(56*Math.sqrt(c.value/(cats[0]?cats[0].value:1)));
-      return '<span style="position:absolute;top:'+pos[i][1]+'px;inset-inline-start:'+pos[i][0]+'px;width:'+size+'px;height:'+size+'px;border-radius:50%;background:radial-gradient(circle at 35% 30%,'+COLORS[i%COLORS.length]+'cc,'+COLORS[i%COLORS.length]+'66);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;font-weight:900;font-size:11px;text-align:center;padding:4px">'
-        + esc(catName(c.name)) + '<span class="amt">'+fmt(c.value)+'</span></span>';
-    }).join('');
+      var size = 86 + Math.round(62*Math.sqrt(c.value/(cats[0]?cats[0].value:1)));
+      return '<span style="flex:none;width:'+size+'px;height:'+size+'px;border-radius:50%;background:radial-gradient(circle at 35% 30%,'+COLORS[i%COLORS.length]+'d9,'+COLORS[i%COLORS.length]+'73);border:1px solid '+COLORS[i%COLORS.length]+'aa;box-shadow:0 10px 24px rgba(0,0,0,.35),inset 0 1px 0 rgba(255,255,255,.35);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;font-weight:900;font-size:12px;line-height:1.5;text-align:center;padding:8px">'
+        + esc(catName(c.name)) + '<span class="amt" style="font-size:13px">'+fmt(c.value)+'</span></span>';
+    }).join('') || '<div class="muted">ما في مصروف بعد</div>';
 
     // compare + people
     var prev = D.prev_expense, diff = prev ? Math.round((s.expense-prev)/prev*100) : null;
     $('compare').innerHTML = '<div class="row"><span class="sect">مقارنة بالشهر الماضي</span>'
       + (diff==null?'':'<span style="color:'+(diff<=0?'#7ee2a8':'#ff9d9d')+';font-weight:900">'+(diff<=0?'أقل بـ':'أكتر بـ')+Math.abs(diff)+'%</span>') + '</div>'
-      + '<div style="margin-top:13px"><div class="row"><span class="muted">الشهر الماضي</span><b class="amt">'+fmt(prev)+' ل.س</b></div>'
-      + '<div class="bar"><div class="fill" style="width:'+(prev?100:0)+'%;opacity:.45"></div></div>'
-      + '<div class="row" style="margin-top:11px"><span class="muted">هالشهر</span><b class="amt">'+fmt(s.expense)+' ل.س</b></div>'
+      +  '<div style="margin-top:13px"><div class="row"><span class="muted">'+(monthOffset===0?'الشهر الماضي':'اللي قبلو')+'</span><b class="amt">'+fmt(prev)+' ل.س</b></div>'
+      + '<div class="bar"><div class="fill" style="width:'+(Math.max(prev,s.expense)?Math.round(prev/Math.max(prev,s.expense)*100):0)+'%;opacity:.45"></div></div>'
+      +  '<div class="row" style="margin-top:11px"><span class="muted">'+(monthOffset===0?'هالشهر':'الشهر الماضي')+'</span><b class="amt">'+fmt(s.expense)+' ل.س</b></div>'
       + '<div class="bar"><div class="fill" style="width:'+(prev?Math.min(100,Math.round(s.expense/prev*100)):0)+'%"></div></div></div>'
       + '<div class="row" style="margin-top:15px;gap:9px">'
       + D.people.map(function(p){ return '<div class="stat"><div class="muted">مصروف '+esc(p.name)+'</div><div class="amt" style="font-weight:900;margin-top:2px">'+fmt(p.value)+'</div></div>'; }).join('')
