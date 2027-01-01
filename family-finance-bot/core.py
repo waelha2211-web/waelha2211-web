@@ -69,6 +69,8 @@ class DB:
             id {idcol}, kind TEXT, amount REAL, currency TEXT, category TEXT,
             note TEXT, person TEXT, user_id BIGINT, rate REAL, created_at TEXT)""")
         self.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
+        # أيقونة الادخار صارت 🪙 بدل 🐷 بطلب وائل: حدّث تصنيف الحركات القديمة
+        self.execute("UPDATE transactions SET category='🪙 ادخار' WHERE category='🐷 ادخار'")
         # منع تكرار تحديثات تيليغرام: كل update_id يُحجز مرة وحدة قبل تنفيذ
         # أثره، حتى لو أعادت الواجهة أو تيليغرام تسليم التحديث نفسه ما
         # تتسجل حركة مالية مرتين.
@@ -421,7 +423,7 @@ def report(db, kind, ref=None):
         lines += ["", f"📅 معدل المصروف اليومي: {fmt_syp(exp/days)}"]
     if inc and exp:
         save_pct = net/inc*100
-        lines.append(f"🐷 نسبة الادخار من الدخل: {save_pct:.0f}% " + ("ممتاز! 🌟" if save_pct>=20 else "منيح، فينا نحسّن 💪" if save_pct>=0 else "انتبه، المصروف أكبر من الدخل 🚨"))
+        lines.append(f"🪙 نسبة الادخار من الدخل: {save_pct:.0f}% " + ("ممتاز! 🌟" if save_pct>=20 else "منيح، فينا نحسّن 💪" if save_pct>=0 else "انتبه، المصروف أكبر من الدخل 🚨"))
     if kind == "month":
         # مقارنة ذكية مع الشهر الماضي
         prev_ref = s - timedelta(days=1)
