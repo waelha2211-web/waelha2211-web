@@ -1178,8 +1178,10 @@ async def catch_up_reports(ctx):
             db.set_setting(f"last_{kind}_report", "init")
 
 async def setup_commands(app):
-    """قائمة الأوامر اللي بتطلع عند كتابة / بالمحادثة."""
-    await app.bot.set_my_commands([
+    """قائمة الأوامر اللي بتطلع عند كتابة / بالمحادثة.
+    بتنضبط للافتراضي وللعربية سوا، لأن تيليغرام العربي بياخد
+    نسخة ar إذا موجودة وبيتجاهل الافتراضية."""
+    parent_cmds = [
         BotCommand("start", "MENU"),
         BotCommand("today", "📊 تقرير اليوم"),
         BotCommand("week", "📅 تقرير الأسبوع"),
@@ -1195,17 +1197,24 @@ async def setup_commands(app):
         BotCommand("cancel", "❌ إلغاء الخطوة الحالية"),
         BotCommand("help", "❓ مساعدة"),
         BotCommand("myid", "🆔 رقم حسابي"),
-    ])
+    ]
+    await app.bot.set_my_commands(parent_cmds)
+    await app.bot.set_my_commands(parent_cmds, language_code="ar")
     if DAUGHTER_ID:
-        try:
-            await app.bot.set_my_commands([
-                BotCommand("start", "👛 محفظتي ورصيدي"),
-                BotCommand("wallet", "👛 رصيدي وحركاتي"),
-                BotCommand("cancel", "❌ إلغاء الخطوة الحالية"),
-                BotCommand("help", "❓ مساعدة"),
-            ], scope=BotCommandScopeChat(DAUGHTER_ID))
-        except Exception:
-            pass
+        daughter_cmds = [
+            BotCommand("start", "👛 محفظتي ورصيدي"),
+            BotCommand("wallet", "👛 رصيدي وحركاتي"),
+            BotCommand("cancel", "❌ إلغاء الخطوة الحالية"),
+            BotCommand("help", "❓ مساعدة"),
+        ]
+        for lang in (None, "ar"):
+            try:
+                await app.bot.set_my_commands(
+                    daughter_cmds, scope=BotCommandScopeChat(DAUGHTER_ID),
+                    language_code=lang)
+            except Exception:
+                pass
+
 async def dedup_guard(update, ctx):
     """أول معالج لكل تحديث: بيحجز update_id بقاعدة البيانات قبل أي أثر.
 
