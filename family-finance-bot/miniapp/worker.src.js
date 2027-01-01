@@ -245,6 +245,31 @@ export default {
     if (url.pathname === "/health") {
       return Response.json({ ok: true, service: "family-finance-miniapp" });
     }
+    if (url.pathname === "/api/auth" && request.method === "POST") {
+      // مدخل التطبيق الرئيسي: initData بتروح للبوت على Render
+      // ليتحقق منها بتوكنه، ويرجع توكن لوحة موقّع بسرنا.
+      let body = {};
+      try { body = await request.json(); } catch {}
+      const authUrl = env.MINIAPP_AUTH_URL ||
+        "https://family-finance-bot-05qo.onrender.com/miniapp-auth";
+      try {
+        const res = await fetch(authUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Miniapp-Secret": env.MINIAPP_SECRET || "",
+          },
+          body: JSON.stringify({ initData: body.initData || "" }),
+        });
+        const data = await res.json().catch(() => ({}));
+        return Response.json(data, {
+          status: res.status,
+          headers: { "Cache-Control": "no-store" },
+        });
+      } catch (e) {
+        return Response.json({ error: "auth_unavailable" }, { status: 502 });
+      }
+    }
     if (url.pathname === "/api/dashboard") {
       const auth = request.headers.get("Authorization") || "";
       const user = await verifyToken(auth.replace(/^Bearer\s+/i, ""), env.MINIAPP_SECRET);
