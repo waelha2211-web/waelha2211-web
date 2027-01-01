@@ -1182,7 +1182,7 @@ async def setup_commands(app):
     بتنضبط للافتراضي وللعربية سوا، لأن تيليغرام العربي بياخد
     نسخة ar إذا موجودة وبيتجاهل الافتراضية."""
     parent_cmds = [
-        BotCommand("start", "MENU"),
+        BotCommand("start", "🏠 القائمة الرئيسية"),
         BotCommand("today", "📊 تقرير اليوم"),
         BotCommand("week", "📅 تقرير الأسبوع"),
         BotCommand("month", "🗓 تقرير الشهر"),
