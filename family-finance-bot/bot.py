@@ -1325,8 +1325,8 @@ def main():
     # منع التكرار قبل كل المعالجات (مجموعة -1 قبل مجموعة المحادثات 0).
     app.add_handler(TypeHandler(Update, dedup_guard), group=-1)
     conv = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex(r"^?(➕ دخل|دخل ➕|دخل \+)$"), lambda u, c: begin_add(u, c, "income")),
-                      MessageHandler(filters.Regex("^\u202b??(➖ مصروف|مصروف ➖|مصروف −)$"), lambda u, c: begin_add(u, c, "expense"))],
+        entry_points=[MessageHandler(filters.Regex(r"^(➕ دخل|دخل ➕|دخل \+)$"), lambda u, c: begin_add(u, c, "income")),
+                      MessageHandler(filters.Regex("^(➖ مصروف|مصروف ➖|مصروف −)$"), lambda u, c: begin_add(u, c, "expense"))],
         states={AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_amount)],
                 CURRENCY: [CallbackQueryHandler(got_currency, pattern="^cur:")],
                 CATEGORY: [CallbackQueryHandler(got_category, pattern="^cat:")],
@@ -1334,11 +1334,11 @@ def main():
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start_reset)])
     wconv = ConversationHandler(
         entry_points=[CallbackQueryHandler(wallet_cb, pattern="^(wtop|wspend|wlist):"),
-                      MessageHandler(filters.Regex("^\u202b??(💸 صرفت|صرفت 💸|صرفت)$"), daughter_spend_begin)],
-        states={W_AMOUNT: [MessageHandler(filters.Regex("^\u202b??(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|💸 صرفت|صرفت 💸|↩️ تراجع|تراجع ↩️|❓ مساعدة|مساعدة ❓|تراجع|مساعدة|رصيدي وحركاتي)$"), wallet_escape),
+                      MessageHandler(filters.Regex("^(💸 صرفت|صرفت 💸|صرفت)$"), daughter_spend_begin)],
+        states={W_AMOUNT: [MessageHandler(filters.Regex("^(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|💸 صرفت|صرفت 💸|↩️ تراجع|تراجع ↩️|❓ مساعدة|مساعدة ❓|تراجع|مساعدة|رصيدي وحركاتي)$"), wallet_escape),
                            MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_amount)],
                 W_CAT: [CallbackQueryHandler(wallet_cat, pattern="^wcat:")],
-                W_NOTE: [MessageHandler(filters.Regex("^\u202b??(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|رصيدي وحركاتي|💸 صرفت|صرفت 💸|صرفت|↩️ تراجع|تراجع ↩️|تراجع|❓ مساعدة|مساعدة ❓|مساعدة)$"), wallet_escape),
+                W_NOTE: [MessageHandler(filters.Regex("^(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|رصيدي وحركاتي|💸 صرفت|صرفت 💸|صرفت|↩️ تراجع|تراجع ↩️|تراجع|❓ مساعدة|مساعدة ❓|مساعدة)$"), wallet_escape),
                          MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_note)]},
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start_reset)])
     app.add_handler(wconv)
@@ -1382,19 +1382,19 @@ def main():
     app.add_handler(CommandHandler("wallet", lambda u, c: wallet_list_cmd(u, c) if is_daughter(u) else wallet_menu(u, c)))
     app.add_handler(CommandHandler("recurring", recurring_menu))
     app.add_handler(CommandHandler("savings", goals_menu))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(📊 تقرير اليوم|تقرير اليوم 📊|تقرير اليوم)$"), lambda u, c: report_cmd(u, c, "day")))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(📅 تقرير الأسبوع|تقرير الأسبوع 📅|تقرير الأسبوع)$"), lambda u, c: report_cmd(u, c, "week")))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(🗓 تقرير الشهر|تقرير الشهر 🗓|تقرير الشهر)$"), lambda u, c: report_cmd(u, c, "month")))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(💱 سعر الصرف|سعر الصرف 💱|سعر الصرف)$"), rate_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(🎯 الميزانية|الميزانية 🎯|الميزانية)$"), budget_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(↩️ تراجع|تراجع ↩️|تراجع)$"), lambda u, c: daughter_undo(u, c) if is_daughter(u) else undo_cmd(u, c)))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(🧾 الحركات|الحركات 🧾|الحركات)$"), list_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(📤 تصدير Excel|تصدير Excel 📤|تصدير Excel)$"), export_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(❓ مساعدة|مساعدة ❓|مساعدة)$"), help_cmd))
-    app.add_handler(MessageHandler(filters.Regex(r"^\u202b??(👧 محفظة .+|محفظة .+ 👧|محفظة .+)$"), wallet_menu))  # أي إملاء قديم للزر بيشتغل
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|رصيدي وحركاتي)$"), wallet_list_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??(🔁 المتكررة|المتكررة 🔁|المتكررة)$"), recurring_menu))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b??((🪙|🐷) الادخار|الادخار (🪙|🐷)|الادخار)$"), goals_menu))
+    app.add_handler(MessageHandler(filters.Regex("^(📊 تقرير اليوم|تقرير اليوم 📊|تقرير اليوم)$"), lambda u, c: report_cmd(u, c, "day")))
+    app.add_handler(MessageHandler(filters.Regex("^(📅 تقرير الأسبوع|تقرير الأسبوع 📅|تقرير الأسبوع)$"), lambda u, c: report_cmd(u, c, "week")))
+    app.add_handler(MessageHandler(filters.Regex("^(🗓 تقرير الشهر|تقرير الشهر 🗓|تقرير الشهر)$"), lambda u, c: report_cmd(u, c, "month")))
+    app.add_handler(MessageHandler(filters.Regex("^(💱 سعر الصرف|سعر الصرف 💱|سعر الصرف)$"), rate_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^(🎯 الميزانية|الميزانية 🎯|الميزانية)$"), budget_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^(↩️ تراجع|تراجع ↩️|تراجع)$"), lambda u, c: daughter_undo(u, c) if is_daughter(u) else undo_cmd(u, c)))
+    app.add_handler(MessageHandler(filters.Regex("^(🧾 الحركات|الحركات 🧾|الحركات)$"), list_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^(📤 تصدير Excel|تصدير Excel 📤|تصدير Excel)$"), export_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^(❓ مساعدة|مساعدة ❓|مساعدة)$"), help_cmd))
+    app.add_handler(MessageHandler(filters.Regex(r"^(👧 محفظة .+|محفظة .+ 👧|محفظة .+)$"), wallet_menu))  # أي إملاء قديم للزر بيشتغل
+    app.add_handler(MessageHandler(filters.Regex("^(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|رصيدي وحركاتي)$"), wallet_list_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^(🔁 المتكررة|المتكررة 🔁|المتكررة)$"), recurring_menu))
+    app.add_handler(MessageHandler(filters.Regex("^((🪙|🐷) الادخار|الادخار (🪙|🐷)|الادخار)$"), goals_menu))
     app.add_handler(CallbackQueryHandler(batch_undo_cb, pattern="^bundo:"))
     app.add_handler(CallbackQueryHandler(voice_cb, pattern="^(vok|vno|vedit):"))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_handler))
