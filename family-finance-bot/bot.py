@@ -1180,7 +1180,7 @@ async def catch_up_reports(ctx):
 async def setup_commands(app):
     """قائمة الأوامر اللي بتطلع عند كتابة / بالمحادثة."""
     await app.bot.set_my_commands([
-        BotCommand("start", "🏠 القائمة الرئيسية"),
+        BotCommand("start", "MENU"),
         BotCommand("today", "📊 تقرير اليوم"),
         BotCommand("week", "📅 تقرير الأسبوع"),
         BotCommand("month", "🗓 تقرير الشهر"),
