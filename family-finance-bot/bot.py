@@ -4,14 +4,15 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("family-finance-bot")
 from datetime import time
 from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, KeyboardButton,
-                    BotCommand, BotCommandScopeChat, WebAppInfo, MenuButtonWebApp)
+                    BotCommand, BotCommandScopeChat, WebAppInfo, MenuButtonCommands)
 from telegram import InlineKeyboardButton as _IKB
 from telegram.error import BadRequest
 from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
                           CallbackQueryHandler, ConversationHandler, ContextTypes, TypeHandler, filters)
 from core import DB, report, parse_quick, parse_multi, extract_amount, normalize_misheard, missed_reports, fetch_street_rate, EXPENSE_CATS, INCOME_CATS, AR_DIGITS, AR_NAMES, ar_name, fmt_syp, fmt_usd, TZ, now
 from webhook_settings import resolve_webhook_settings
-from miniapp_token import make_miniapp_url
+from miniapp_token import make_miniapp_url, make_token
+from miniapp_auth import verify_init_data
 
 def InlineKeyboardButton(text, callback_data=None, style=None, **kw):
     """زر ملوّن تلقائياً: تأكيد أخضر، حذف/إلغاء أحمر، والباقي أزرق."""
@@ -90,19 +91,39 @@ def daughter_menu_of(update):
     u = update.effective_user
     return daughter_menu_for(u.id if u else 0)
 
-async def set_miniapp_menu_button(ctx, user_id, role, name, label):
-    """زر «Open» جنب خانة الكتابة وبقائمة المحادثات، لكل مستخدم
-    برابطه الموقّع الخاص. فشله ما بيوقف البوت ولا بيصمت القائمة."""
-    if not MINIAPP_SECRET or not user_id:
+async def restore_commands_button(ctx, user_id):
+    """زر الأوامر ☰ يرجع لمحله: مدخل اللوحة صار زر Open الرئيسي
+    وزر القائمة الملوّن، فما في داعي ياخد محل الأوامر."""
+    if not user_id:
         return
     try:
-        url = make_miniapp_url(MINIAPP_URL, user_id, role, name, MINIAPP_SECRET)
         await ctx.bot.set_chat_menu_button(
-            chat_id=user_id,
-            menu_button=MenuButtonWebApp(text=label, web_app=WebAppInfo(url=url)))
+            chat_id=user_id, menu_button=MenuButtonCommands())
     except Exception:
-        log.exception("تعذّر ضبط زر قائمة اللوحة للمستخدم %s", user_id)
-AMOUNT, CURRENCY, CATEGORY, NOTE = range(4)
+        log.exception("تعذّر إرجاع زر الأوامر للمستخدم %s", user_id)
+
+def miniapp_auth_response(body, shared_secret):
+    """جسر التطبيق الرئيسي: initData موقّعة من تيليغرام بتدخل،
+    وتوكن لوحة موقّع بسرنا بيطلع، للعائلة بس."""
+    import hmac as _hmac
+    if not MINIAPP_SECRET or not shared_secret or not _hmac.compare_digest(
+            str(shared_secret), MINIAPP_SECRET):
+        return 401, {"error": "unauthorized"}
+    user = verify_init_data((body or {}).get("initData", ""),
+                            os.environ.get("BOT_TOKEN", ""))
+    if not user:
+        return 401, {"error": "unauthorized"}
+    uid = int(user["id"])
+    if DAUGHTER_ID and uid == DAUGHTER_ID:
+        role, name = "daughter", DAUGHTER_NAME
+    elif uid in ALLOWED:
+        role = "parent"
+        name = ar_name(NAMES.get(uid, user.get("first_name") or ""))
+    else:
+        return 403, {"error": "forbidden"}
+    return 200, {"token": make_token(uid, role, name, MINIAPP_SECRET,
+                                     ttl_seconds=24 * 3600)}
+
 
 def allowed(update):
     return not ALLOWED or update.effective_user.id in ALLOWED
@@ -123,16 +144,14 @@ async def start(update, ctx):
     for k in ("voice_edit", "pending_voice"):
         ctx.user_data.pop(k, None)
     if is_daughter(update):
-        await set_miniapp_menu_button(ctx, update.effective_user.id,
-                                      "daughter", DAUGHTER_NAME, "محفظتي")
+        await restore_commands_button(ctx, update.effective_user.id)
         await update.message.reply_text(
             f"أهلاً {DAUGHTER_NAME} 👋\nهي محفظة مصروفك 👛\n"
             f"رصيدك هلأ: {fmt_syp(db.wallet_balance())}\n"
             "لما تصرفي سجّلي من زر 💸 صرفت، وأنا بحسبلك كم باقي معك.", reply_markup=daughter_menu_of(update))
         return
     if not await guard(update): return
-    await set_miniapp_menu_button(ctx, update.effective_user.id,
-                                  "parent", person(update), "لوحة العائلة")
+    await restore_commands_button(ctx, update.effective_user.id)
     await update.message.reply_text(
         f"أهلاً {person(update)} 👋\nأنا دفتر مصاريف العائلة 💰\n"
         "سجّل كل ليرة بتدخل وبتخرج، وأنا بحسب وببعت تقارير يومية وأسبوعية وشهرية.\n\n"
@@ -1224,6 +1243,55 @@ async def on_error(update, ctx):
                 "⚠️ صار خطأ مفاجئ عندي وما كملت العملية. جرّب مرة تانية، أو /cancel وبلّش من جديد 👇")
     except Exception:
         pass
+async def run_webhook_server(app, webhook, port):
+    """خادم webhook نفسه، زائد مسار تحقق اللوحة /miniapp-auth.
+    سلوك تيليغرام ما بيتغير: نفس المسار ونفس السر ونفس المعالجة."""
+    import json as _json
+    from tornado.web import Application as WebApp, RequestHandler
+
+    class Health(RequestHandler):
+        def get(self):
+            self.write({"ok": True})
+
+    class Webhook(RequestHandler):
+        async def post(self):
+            if webhook.secret_token and self.request.headers.get(
+                    "X-Telegram-Bot-Api-Secret-Token") != webhook.secret_token:
+                self.set_status(401); return
+            try:
+                data = _json.loads(self.request.body or b"{}")
+            except ValueError:
+                self.set_status(400); return
+            await app.process_update(Update.de_json(data, app.bot))
+            self.write({"ok": True})
+
+    class MiniappAuth(RequestHandler):
+        def post(self):
+            try:
+                body = _json.loads(self.request.body or b"{}")
+            except ValueError:
+                body = {}
+            status, payload = miniapp_auth_response(
+                body, self.request.headers.get("X-Miniapp-Secret", ""))
+            self.set_status(status)
+            self.write(payload)
+
+    await app.initialize()
+    await app.start()
+    await app.bot.set_webhook(url=webhook.webhook_url,
+                              secret_token=webhook.secret_token)
+    web = WebApp([(r"/", Health),
+                  (r"/miniapp-auth", MiniappAuth),
+                  ("/" + webhook.url_path, Webhook)])
+    web.listen(port, address="0.0.0.0")
+    print(f"💰 الخادم شغال على المنفذ {port}")
+    import asyncio as _asyncio
+    try:
+        await _asyncio.Event().wait()
+    finally:
+        await app.stop()
+        await app.shutdown()
+
 def main():
     app = Application.builder().token(os.environ["BOT_TOKEN"]).post_init(setup_commands).build()
     app.add_error_handler(on_error)
@@ -1331,9 +1399,8 @@ def main():
         print("💰 بوت مصاريف العائلة شغال (webhook عبر واجهة Cloudflare)..."
               if webhook.public_front_door else
               "💰 بوت مصاريف العائلة شغال (webhook مباشر)...")
-        app.run_webhook(listen="0.0.0.0", port=port, url_path=webhook.url_path,
-                        webhook_url=webhook.webhook_url,
-                        secret_token=webhook.secret_token)
+        import asyncio
+        asyncio.run(run_webhook_server(app, webhook, port))
     else:
         print("💰 بوت مصاريف العائلة شغال (polling)...")
         app.run_polling()
