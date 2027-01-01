@@ -11,6 +11,24 @@
 #bubbles[hidden]{display:none!important}
 #greet{font-family:'Qomra','Cairo',sans-serif;color:#ecca7d;font-size:15px}
 h1{font-family:'Qomra','Cairo',sans-serif;background:linear-gradient(120deg,#f6efdb,#ecca7d 55%,#c99b3f);-webkit-background-clip:text;background-clip:text;color:transparent}
+
+#fab{position:fixed;inset-inline-end:18px;bottom:calc(104px + var(--tg-content-safe-area-inset-bottom,0px));z-index:30;width:58px;height:58px;border-radius:50%;border:1px solid #ecca7d88;background:linear-gradient(145deg,#ecca7d,#c99b3f);color:#231a05;font-size:30px;font-weight:900;box-shadow:0 14px 30px rgba(0,0,0,.45),inset 0 1px 0 rgba(255,255,255,.6);cursor:pointer}
+#sheet-wrap{position:fixed;inset:0;z-index:40;background:rgba(3,6,16,.66);backdrop-filter:blur(4px);display:flex;align-items:flex-end}
+#sheet-wrap[hidden]{display:none}
+#sheet{width:100%;max-height:88vh;overflow:auto;background:linear-gradient(180deg,#131f42,#0b1330);border-top:1px solid #ecca7d55;border-radius:26px 26px 0 0;padding:18px 18px calc(22px + var(--tg-content-safe-area-inset-bottom,0px));box-shadow:0 -18px 50px rgba(0,0,0,.5)}
+.seg2{display:flex;background:#ffffff10;border:1px solid #ffffff1f;border-radius:16px;padding:4px;gap:4px}
+.seg2 button{flex:1;border:0;border-radius:12px;padding:11px;background:transparent;color:#c8d2ee;font:inherit;font-weight:900;cursor:pointer}
+.seg2 button.on-exp{background:linear-gradient(145deg,#ff9d9d,#e05b5b);color:#2b0d0d}
+.seg2 button.on-inc{background:linear-gradient(145deg,#7ee2a8,#35b06f);color:#06280f}
+#add-amount{width:100%;box-sizing:border-box;margin-top:14px;background:#ffffff0d;border:1px solid #ecca7d44;border-radius:16px;padding:14px;color:#f6efdb;font:inherit;font-size:24px;font-weight:900;text-align:center;outline:none}
+#add-note{width:100%;box-sizing:border-box;margin-top:10px;background:#ffffff0d;border:1px solid #ffffff22;border-radius:14px;padding:12px;color:#f6efdb;font:inherit;outline:none}
+.cat-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+.cat-chip{border:1px solid #ffffff22;background:#ffffff0d;color:#e8ecfa;border-radius:14px;padding:11px 8px;font:inherit;font-weight:800;cursor:pointer}
+.cat-chip.on{border-color:#ecca7d;background:rgba(236,202,125,.16);color:#ecca7d}
+#add-save{width:100%;margin-top:16px;border:0;border-radius:16px;padding:15px;background:linear-gradient(145deg,#ecca7d,#c99b3f);color:#231a05;font:inherit;font-size:17px;font-weight:900;cursor:pointer}
+#add-save:disabled{opacity:.55}
+#toast{position:fixed;top:calc(64px + var(--tg-content-safe-area-inset-top,0px));inset-inline:18px;z-index:50;background:#123524;border:1px solid #7ee2a866;color:#dff7e8;border-radius:16px;padding:13px;text-align:center;font-weight:900;box-shadow:0 14px 34px rgba(0,0,0,.45)}
+#toast[hidden]{display:none}
 body{margin:0;font-family:'Cairo','Segoe UI',system-ui,sans-serif;background:#070d22;color:#f6efdb}
 .ff.tg-full{padding-top:calc(56px + var(--tg-content-safe-area-inset-top,0px))}
 .ff{min-height:100dvh;background:radial-gradient(120% 60% at 85% -10%,#2a3f7d 0%,transparent 55%),radial-gradient(90% 50% at 0% 110%,#3a2c12 0%,transparent 50%),linear-gradient(170deg,#070d22,#0d1734 55%,#12204a);padding:calc(20px + var(--tg-content-safe-area-inset-top,0px)) 16px 128px;max-width:480px;margin:0 auto;position:relative;overflow:hidden}
@@ -156,6 +174,28 @@ section .card:nth-child(2){animation-delay:.07s}section .card:nth-child(3){anima
     <button class="tab" data-tab="stats"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M5 20V10M12 20V4M19 20v-8"/></svg>التحليل</button>
     <button class="tab" data-tab="save"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.5"/></svg>الادخار</button>
   </nav>
+
+  <button id="fab" hidden aria-label="إدخال حركة">+</button>
+  <div id="toast" hidden></div>
+  <div id="sheet-wrap" hidden>
+    <div id="sheet">
+      <div class="row"><span class="sect" id="sheet-title">إدخال حركة</span>
+        <button class="pill" id="sheet-close">إغلاق</button></div>
+      <div class="seg2" id="kind-seg" style="margin-top:14px">
+        <button id="kind-exp" class="on-exp">🔴 مصروف</button>
+        <button id="kind-inc">🟢 دخل</button>
+      </div>
+      <input id="add-amount" inputmode="decimal" placeholder="المبلغ">
+      <div class="seg2" id="cur-seg" style="margin-top:10px">
+        <button id="cur-syp" class="on-inc">ليرة سورية</button>
+        <button id="cur-usd">دولار $</button>
+      </div>
+      <div class="cat-grid" id="cat-grid"></div>
+      <input id="add-note" placeholder="ملاحظة (اختياري)">
+      <div id="add-err" style="color:#ff9d9d;font-weight:800;margin-top:10px" hidden></div>
+      <button id="add-save">✅ سجّلها</button>
+    </div>
+  </div>
 </div>
 <script>
 (function(){
@@ -241,7 +281,7 @@ section .card:nth-child(2){animation-delay:.07s}section .card:nth-child(3){anima
     $('all').innerHTML = list.length ? list.map(txRow).join('') : '<div class="muted" style="padding:16px;text-align:center">ما في حركة مطابقة</div>';
   }
 
-  function render(){
+  function render(){ $('fab').hidden=false;
     if (D.role === 'daughter') {
       $('greet').textContent = 'أهلاً ' + (D.name||'');
       $('nav').hidden = true;
@@ -407,6 +447,72 @@ section .card:nth-child(2){animation-delay:.07s}section .card:nth-child(3){anima
           : 'صار خلل مؤقت، جرّب مرة تانية بعد شوي.';
       });
   }
+
+  // ---- إدخال حركة من اللوحة ----
+  var ADD_CATS = {
+    expense: ['🍞 أكل وشرب','🚌 مواصلات','🧾 فواتير','🏥 صحة','🎓 تعليم','🛒 تسوق','🏠 بيت','🎁 هدايا','✨ أخرى'],
+    income: ['💼 راتب','🛠 عمل إضافي','🎁 هدية','💱 تصريف','✨ أخرى'],
+    wallet: ['🍞 أكل وشرب','🚌 مواصلات','📚 قرطاسية ودراسة','👗 لبس','🎁 هدايا','✨ أخرى']
+  };
+  var addKind='expense', addCur='SYP', addCat='', addIdem='';
+  function toast(msg){ var el=$('toast'); el.textContent=msg; el.hidden=false;
+    setTimeout(function(){ el.hidden=true; }, 3200); }
+  function renderCats(){
+    var list = (D && D.role==='daughter') ? ADD_CATS.wallet : ADD_CATS[addKind];
+    if (list.indexOf(addCat)<0) addCat=list[0];
+    $('cat-grid').innerHTML = list.map(function(c){
+      return '<button class="cat-chip'+(c===addCat?' on':'')+'" data-cat="'+esc(c)+'">'+esc(c)+'</button>';
+    }).join('');
+    document.querySelectorAll('[data-cat]').forEach(function(b){
+      b.addEventListener('click',function(){ addCat=b.getAttribute('data-cat'); renderCats(); });
+    });
+  }
+  function openSheet(){
+    addIdem = (window.crypto && crypto.randomUUID) ? crypto.randomUUID()
+      : 'idem-'+Date.now()+'-'+Math.random().toString(36).slice(2);
+    var daughter = D && D.role==='daughter';
+    $('sheet-title').textContent = daughter ? 'صرفت من محفظتي' : 'إدخال حركة';
+    $('kind-seg').style.display = daughter ? 'none' : 'flex';
+    $('cur-seg').style.display = daughter ? 'none' : 'flex';
+    $('add-amount').value=''; $('add-note').value=''; $('add-err').hidden=true;
+    renderCats();
+    $('sheet-wrap').hidden=false;
+    setTimeout(function(){ $('add-amount').focus(); }, 250);
+  }
+  $('fab').addEventListener('click', openSheet);
+  $('sheet-close').addEventListener('click',function(){ $('sheet-wrap').hidden=true; });
+  $('sheet-wrap').addEventListener('click',function(e){ if(e.target===this) this.hidden=true; });
+  $('kind-exp').addEventListener('click',function(){ addKind='expense';
+    this.className='on-exp'; $('kind-inc').className=''; renderCats(); });
+  $('kind-inc').addEventListener('click',function(){ addKind='income';
+    this.className='on-inc'; $('kind-exp').className=''; renderCats(); });
+  $('cur-syp').addEventListener('click',function(){ addCur='SYP';
+    this.className='on-inc'; $('cur-usd').className=''; });
+  $('cur-usd').addEventListener('click',function(){ addCur='USD';
+    this.className='on-inc'; $('cur-syp').className=''; });
+  $('add-save').addEventListener('click',function(){
+    var amount = parseFloat(String($('add-amount').value).replace(/[^0-9.]/g,''));
+    var err = $('add-err');
+    if (!amount || amount<=0) { err.textContent='حط مبلغ صحيح أولاً'; err.hidden=false; return; }
+    err.hidden=true;
+    var btn=this; btn.disabled=true; btn.textContent='عم سجّل…';
+    fetch('/api/add', {method:'POST',
+      headers:{'Content-Type':'application/json','Authorization':'Bearer '+token},
+      body: JSON.stringify({kind:addKind, amount:amount, currency:addCur,
+        category:addCat, note:$('add-note').value, idem:addIdem})})
+      .then(function(r){ return r.json().then(function(j){ if(!r.ok) throw new Error(j.error||'add'); return j; }); })
+      .then(function(){
+        $('sheet-wrap').hidden=true;
+        toast('✅ تسجّلت الحركة');
+        if (tg && tg.HapticFeedback) { try{ tg.HapticFeedback.notificationOccurred('success'); }catch(e){} }
+        monthOffset=0; load();
+      })
+      .catch(function(){
+        err.textContent='ما تسجّلت، تحقق من الاتصال وكبس سجّلها مرة تانية، ما رح تتكرر.';
+        err.hidden=false;
+      })
+      .then(function(){ btn.disabled=false; btn.textContent='✅ سجّلها'; });
+  });
   if (!token && tg && tg.initData) {
     fetch('/api/auth', {method:'POST', headers:{'Content-Type':'application/json'},
       body: JSON.stringify({initData: tg.initData})})

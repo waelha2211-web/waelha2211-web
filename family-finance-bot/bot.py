@@ -1266,6 +1266,31 @@ async def run_webhook_server(app, webhook, port):
             await app.process_update(Update.de_json(data, app.bot))
             self.write({"ok": True})
 
+    class MiniappNotify(RequestHandler):
+        async def post(self):
+            import hmac as _hmac
+            if not MINIAPP_SECRET or not _hmac.compare_digest(
+                    self.request.headers.get("X-Miniapp-Secret", ""), MINIAPP_SECRET):
+                self.set_status(401); return
+            try:
+                body = _json.loads(self.request.body or b"{}")
+            except ValueError:
+                body = {}
+            text = str(body.get("text", ""))[:500]
+            exclude = int(body.get("exclude_uid") or 0)
+            if not text:
+                self.set_status(400); return
+            sent = 0
+            for uid in ALLOWED:
+                if uid == exclude:
+                    continue
+                try:
+                    await app.bot.send_message(uid, text)
+                    sent += 1
+                except Exception:
+                    pass
+            self.write({"ok": True, "sent": sent})
+
     class MiniappAuth(RequestHandler):
         def post(self):
             try:
@@ -1283,6 +1308,7 @@ async def run_webhook_server(app, webhook, port):
                               secret_token=webhook.secret_token)
     web = WebApp([(r"/", Health),
                   (r"/miniapp-auth", MiniappAuth),
+                  (r"/miniapp-notify", MiniappNotify),
                   ("/" + webhook.url_path, Webhook)])
     web.listen(port, address="0.0.0.0")
     print(f"💰 الخادم شغال على المنفذ {port}")

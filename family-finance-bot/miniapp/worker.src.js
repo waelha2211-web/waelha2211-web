@@ -239,6 +239,84 @@ async function dashboard(env, user, offset) {
   };
 }
 
+const EXPENSE_CATS = ["🍞 أكل وشرب","🚌 مواصلات","🧾 فواتير","🏥 صحة","🎓 تعليم","🛒 تسوق","🏠 بيت","🎁 هدايا","✨ أخرى"];
+const INCOME_CATS = ["💼 راتب","🛠 عمل إضافي","🎁 هدية","💱 تصريف","✨ أخرى"];
+const WALLET_CATS = ["🍞 أكل وشرب","🚌 مواصلات","📚 قرطاسية ودراسة","👗 لبس","🎁 هدايا","✨ أخرى"];
+
+function damascusNow() {
+  return new Date().toLocaleString("sv-SE", { timeZone: "Asia/Damascus" }).replace(" ", "T") + "+03:00";
+}
+const fmtNum = (n) => Math.round(n).toLocaleString("en-US");
+
+async function notifyBot(env, text, excludeUid) {
+  const url = env.MINIAPP_NOTIFY_URL ||
+    "https://family-finance-bot-05qo.onrender.com/miniapp-notify";
+  try {
+    await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json",
+                 "X-Miniapp-Secret": env.MINIAPP_SECRET || "" },
+      body: JSON.stringify({ text, exclude_uid: excludeUid || 0 }),
+    });
+  } catch {}
+}
+
+// إدخال من اللوحة: نفس قواعد البوت، ومفتاح منع تكرار لكل عملية
+// حتى الكبسة المزدوجة أو إعادة المحاولة ما تسجل الحركة مرتين.
+async function addMovement(env, user, body) {
+  const amount = Number(body.amount);
+  const note = String(body.note || "").slice(0, 200).trim();
+  const idem = String(body.idem || "");
+  if (!idem || idem.length > 80) return [400, { error: "idem" }];
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 1e9)
+    return [400, { error: "amount" }];
+
+  const kind = body.kind === "income" ? "income" : "expense";
+  const cats = user.role === "daughter" ? WALLET_CATS
+    : (kind === "income" ? INCOME_CATS : EXPENSE_CATS);
+  if (!cats.includes(body.category)) return [400, { error: "category" }];
+
+  await neonQuery(env,
+    "CREATE TABLE IF NOT EXISTS miniapp_ops(idem TEXT PRIMARY KEY, tx_id BIGINT, created_at TEXT)");
+  const claimed = await neonQuery(env,
+    "INSERT INTO miniapp_ops(idem, created_at) VALUES($1,$2) ON CONFLICT(idem) DO NOTHING RETURNING idem",
+    [idem, damascusNow()]);
+  if (!claimed.length) return [200, { ok: true, duplicate: true }];
+
+  try {
+    if (user.role === "daughter") {
+      const rows = await neonQuery(env,
+        "INSERT INTO wallet(kind,amount,category,note,by_person,user_id,created_at) VALUES('debit',$1,$2,$3,$4,$5,$6) RETURNING id",
+        [amount, body.category, note, user.name, user.uid, damascusNow()]);
+      await neonQuery(env, "UPDATE miniapp_ops SET tx_id=$1 WHERE idem=$2",
+        [rows[0].id, idem]);
+      await notifyBot(env,
+        `👧 ${user.name} صرفت من محفظتها: ${fmtNum(amount)} ل.س ${body.category}` +
+        (note ? ` — ${note}` : ""), 0);
+      return [200, { ok: true, id: rows[0].id }];
+    }
+    const currency = body.currency === "USD" ? "USD" : "SYP";
+    const rateRows = await neonQuery(env,
+      "SELECT value FROM settings WHERE key='usd_rate'");
+    const rate = num(rateRows[0]?.value) || 158;
+    const rows = await neonQuery(env,
+      "INSERT INTO transactions(kind,amount,currency,category,note,person,user_id,rate,created_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id",
+      [kind, amount, currency, body.category, note, user.name, user.uid, rate, damascusNow()]);
+    await neonQuery(env, "UPDATE miniapp_ops SET tx_id=$1 WHERE idem=$2",
+      [rows[0].id, idem]);
+    const shown = currency === "USD" ? fmtNum(amount) + "$" : fmtNum(amount) + " ل.س";
+    const icon = kind === "income" ? "🟢 دخل" : "🔴 مصروف";
+    await notifyBot(env,
+      `🔔 ${user.name} سجّل من اللوحة ${icon}: ${shown} ${body.category}` +
+      (note ? ` — ${note}` : ""), user.uid);
+    return [200, { ok: true, id: rows[0].id }];
+  } catch (e) {
+    // فشل بعد الحجز: حرّر المفتاح حتى إعادة المحاولة تنجح
+    try { await neonQuery(env, "DELETE FROM miniapp_ops WHERE idem=$1 AND tx_id IS NULL", [idem]); } catch {}
+    throw e;
+  }
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -268,6 +346,19 @@ export default {
         });
       } catch (e) {
         return Response.json({ error: "auth_unavailable" }, { status: 502 });
+      }
+    }
+    if (url.pathname === "/api/add" && request.method === "POST") {
+      const auth = request.headers.get("Authorization") || "";
+      const user = await verifyToken(auth.replace(/^Bearer\s+/i, ""), env.MINIAPP_SECRET);
+      if (!user) return Response.json({ error: "unauthorized" }, { status: 401 });
+      let body = {};
+      try { body = await request.json(); } catch {}
+      try {
+        const [status, payload] = await addMovement(env, user, body);
+        return Response.json(payload, { status, headers: { "Cache-Control": "no-store" } });
+      } catch (e) {
+        return Response.json({ error: "db" }, { status: 502 });
       }
     }
     if (url.pathname === "/api/dashboard") {

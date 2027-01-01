@@ -102,3 +102,48 @@ test("daughter sees wallet only", async () => {
   assert.equal(d.summary, undefined);
   assert.equal(d.transactions, undefined);
 });
+
+test("add movement with idempotency and notify", async () => {
+  const seen = new Set(); const inserts = []; const notes = [];
+  globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("/miniapp-notify")) {
+      notes.push(JSON.parse(opts.body));
+      return Response.json({ ok: true });
+    }
+    const { query, params } = JSON.parse(opts.body);
+    let rows = [];
+    if (query.startsWith("CREATE TABLE")) rows = [];
+    else if (query.includes("INSERT INTO miniapp_ops")) {
+      if (!seen.has(params[0])) { seen.add(params[0]); rows = [{ idem: params[0] }]; }
+    } else if (query.includes("FROM settings")) rows = [{ value: "142" }];
+    else if (query.includes("INSERT INTO transactions")) { inserts.push(params); rows = [{ id: 99 }]; }
+    else if (query.includes("INSERT INTO wallet")) { inserts.push(params); rows = [{ id: 7 }]; }
+    return Response.json({ rows });
+  };
+  const token = await makeToken({ uid: 1, role: "parent", name: "وائل", exp: exp() });
+  const body = { kind: "expense", amount: 250, currency: "SYP",
+                 category: "🍞 أكل وشرب", note: "خبز", idem: "op-1" };
+  const req = () => new Request("https://x/api/add", { method: "POST",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify(body) });
+  const first = await worker.fetch(req(), ENV);
+  assert.equal(first.status, 200);
+  assert.equal((await first.json()).id, 99);
+  const again = await worker.fetch(req(), ENV);
+  assert.equal((await again.json()).duplicate, true);
+  assert.equal(inserts.length, 1);
+  assert.equal(notes.length, 1);
+  assert.equal(notes[0].exclude_uid, 1);
+
+  const badCat = await worker.fetch(new Request("https://x/api/add", { method: "POST",
+    headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify({ ...body, category: "تصنيف مخترع", idem: "op-2" }) }), ENV);
+  assert.equal(badCat.status, 400);
+
+  const dToken = await makeToken({ uid: 9, role: "daughter", name: "سالي", exp: exp() });
+  const dRes = await worker.fetch(new Request("https://x/api/add", { method: "POST",
+    headers: { Authorization: "Bearer " + dToken, "Content-Type": "application/json" },
+    body: JSON.stringify({ amount: 40, category: "🚌 مواصلات", note: "", idem: "op-3" }) }), ENV);
+  assert.equal(dRes.status, 200);
+  assert.equal(notes.length, 2);
+});
