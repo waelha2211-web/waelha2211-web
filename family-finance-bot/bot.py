@@ -187,6 +187,7 @@ async def help_cmd(update, ctx):
         reply_markup=menu_of(update))
 
 # ---------- تدفق الإدخال بالأزرار ----------
+AMOUNT, CURRENCY, CATEGORY, NOTE = range(4)
 async def begin_add(update, ctx, kind):
     if not await guard(update): return ConversationHandler.END
     ctx.user_data["tx"] = {"kind": kind}
