@@ -434,7 +434,7 @@ def log_cloudflare_media_failure(kind, response):
 # the gap before the first one, and a longer gap ends that provider's stream.
 STREAM_STALL_TIMEOUT_SECONDS = positive_seconds("STREAM_STALL_TIMEOUT_SECONDS", 20)
 REPLY_TIMEOUT_SECONDS = positive_seconds("REPLY_TIMEOUT_SECONDS", 90)
-# Heavy text is routed to Nemotron first. A live 2026-12-23 reply was still
+# Heavy text is routed to the strong providers first. A live 2026-12-23 reply was still
 # streaming usefully when the normal 90-second deadline cut it off, so heavy
 # replies get their own total budget; ordinary replies keep the shorter one
 # so provider failures still surface quickly.
@@ -475,14 +475,13 @@ MEMORY_EXTRACTION_DELAY_SECONDS = non_negative_seconds("MEMORY_EXTRACTION_DELAY_
 MEMORY_SKIP_IF_REPLY_SLOWER_THAN_SECONDS = positive_seconds("MEMORY_SKIP_IF_REPLY_SLOWER_THAN_SECONDS", 10)
 MEMORY_PROVIDER_ORDER = os.getenv("MEMORY_PROVIDER_ORDER", "").strip()
 PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
-# The strong Nemotron providers sit last in the configured order on
-# purpose: short fast-routed messages keep their current path, while heavy
-# messages and site building explicitly promote them to first (see
-# routed_providers/generate_site_html). Direct NVIDIA wins over OpenRouter
-# when both keys exist (same model, no free-tier training warning); either
-# one alone takes the strong slot. Without their keys both are skipped
-# entirely and nothing changes.
-STRONG_PROVIDER_NAMES = ("nvidia", "openrouter")
+# The strong providers sit last in the configured order on purpose: short
+# fast-routed messages keep their current path, while heavy messages and
+# site building explicitly promote them to first (see routed_providers/
+# generate_site_html). Adaption leads the strong slot (fast DeepSeek/GLM,
+# public-export privacy guards apply), then direct NVIDIA ahead of
+# OpenRouter. Without a key a provider is skipped entirely.
+STRONG_PROVIDER_NAMES = ("adaption", "nvidia", "openrouter")
 DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,cohere,nvidia,openrouter,adaption"
 RATE_LIMIT_ANSWER_TEXT = (
     "وصلنا مؤقتاً لحدّ الطلبات أو الحصة المجانية عند مزوّدي الذكاء الاصطناعي. "
@@ -693,10 +692,12 @@ def build_provider_plan(environ=None):
                 "nvidia/nemotron-3-ultra-550b-a55b:free",
             ),
         ),
-        # Adaption sits last on purpose: free-plan exports are public by
-        # default, so it only answers when every other provider failed, and
-        # it never receives the user's name, memory or chat history (see
-        # instruction_for/openai_messages/first_memory_provider).
+        # Adaption is last for ordinary replies but first for heavy ones
+        # and site building (STRONG_PROVIDER_NAMES): DeepSeek/GLM answer in
+        # seconds where the free Nemotron endpoint took minutes. Free-plan
+        # exports are public by default, so it never receives the user's
+        # name, memory or chat history (see instruction_for/openai_messages/
+        # first_memory_provider).
         "adaption": (
             read("ADAPTION_API_KEY"), "https://api.prod.adaptionlabs.ai/api/v1",
             configured_models(
@@ -910,7 +911,7 @@ def reply_max_output_tokens(prompt, media_items=None):
 
 
 def strong_providers_first(providers):
-    """Nemotron providers first, direct NVIDIA ahead of OpenRouter."""
+    """Strong providers first: Adaption, then NVIDIA, then OpenRouter."""
     strong = [
         next((p for p in providers if p.name == name), None)
         for name in STRONG_PROVIDER_NAMES
@@ -3222,9 +3223,9 @@ SITE_SYSTEM_INSTRUCTION = (
 async def generate_site_html(providers, description, existing_html=None, on_retry=None):
     """One complete HTML page from the normal providers.
 
-    The Nemotron providers go first when configured (direct NVIDIA ahead
-    of OpenRouter): a strong free model that spends no Cloudflare quota
-    and is not under the same pressure as Gemini.
+    The strong providers go first when configured (Adaption ahead of
+    direct NVIDIA and OpenRouter): strong models that spend no Cloudflare
+    quota and are not under the same pressure as Gemini.
     Cloudflare goes last: a long page would spend a large share of the
     shared daily Workers AI quota that voice and images depend on. Every
     configured provider is included (IFM/Groq join automatically when
