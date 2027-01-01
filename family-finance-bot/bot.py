@@ -16,7 +16,7 @@ def InlineKeyboardButton(text, callback_data=None, style=None, **kw):
     """زر ملوّن تلقائياً: تأكيد أخضر، حذف/إلغاء أحمر، والباقي أزرق."""
     if style is None:
         t = str(text)
-        if t.startswith(("✅", "➕", "💰", "🐷")) or "سجّلها" in t:
+        if t.startswith(("✅", "➕", "💰", "🪙")) or "سجّلها" in t:
             style = "success"
         elif t.startswith(("🗑", "❌", "↩️")) or "حذف" in t or "إلغاء" in t:
             style = "danger"
@@ -31,6 +31,11 @@ async def edit_cb(q, text, reply_markup=None):
     except BadRequest as e:
         if "not modified" not in str(e).lower():
             raise
+
+def cat_rows(cats, prefix):
+    """أزرار التصنيفات بعمودين بدل قائمة طويلة بعمود واحد."""
+    btns = [InlineKeyboardButton(c, callback_data=f"{prefix}:{c}") for c in cats]
+    return [btns[i:i + 2] for i in range(0, len(btns), 2)]
 
 db = DB(os.getenv("DB_PATH", "finance.db"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_IDS", "").split(",") if x.strip()}
@@ -49,7 +54,7 @@ MENU = ReplyKeyboardMarkup(
      [_kb("📊 تقرير اليوم", "primary"), _kb("📅 تقرير الأسبوع", "primary"), _kb("🗓 تقرير الشهر", "primary")],
      [_kb("💱 سعر الصرف", "primary"), _kb("🎯 الميزانية", "primary"), _kb("↩️ تراجع", "danger")],
      [_kb("🧾 الحركات", "primary"), _kb("📤 تصدير Excel", "success"), _kb("❓ مساعدة", "primary")],
-     [_kb(f"👧 محفظة {DAUGHTER_NAME}", "success"), _kb("🔁 المتكررة", "primary"), _kb("🐷 الادخار", "success")]],
+     [_kb(f"👧 محفظة {DAUGHTER_NAME}", "success"), _kb("🔁 المتكررة", "primary"), _kb("🪙 الادخار", "success")]],
     resize_keyboard=True)
 DAUGHTER_MENU = ReplyKeyboardMarkup(
     [[_kb("💸 صرفت", "primary"), _kb("👛 رصيدي وحركاتي", "success")],
@@ -110,7 +115,7 @@ async def help_cmd(update, ctx):
         "• 🎙 التسجيل الصوتي: ابعت رسالة صوتية «صرفت 200 مواصلات» وبأكد معك قبل التسجيل، وإذا خربط بكلمة كبس «✏️ عدّل النص» وصحّحها كتابة\n"
         "• 📝 عدة أسطر برسالة وحدة: كل سطر حركة، مثل «١٠٠ مواصلات» بسطر و«١٥٠ تصوير» بسطر تاني\n"
         "• 🔁 المتكررة: إيجار واشتراكات وأقساط بتنبيه قبل الاستحقاق بيومين وتسجيل بكبسة\n"
-        "• 🐷 الادخار: أهداف وحصالة بشريط تقدم\n"
+        "• 🪙 الادخار: أهداف وحصالة بشريط تقدم\n"
         "• اكتب / لتطلعلك قائمة الأوامر كلها\n"
         "• التقارير التلقائية: كل يوم 9 المسا، وكل جمعة، وأول كل شهر — بتوصلك إنت وزوجتك 📬",
         reply_markup=MENU)
@@ -141,7 +146,7 @@ async def got_currency(update, ctx):
     q = update.callback_query; await q.answer()
     ctx.user_data["tx"]["currency"] = q.data.split(":")[1]
     cats = EXPENSE_CATS if ctx.user_data["tx"]["kind"] == "expense" else INCOME_CATS
-    rows = [[InlineKeyboardButton(c, callback_data=f"cat:{c}")] for c in cats]
+    rows = cat_rows(cats, "cat")
     await edit_cb(q, "شو التصنيف؟", reply_markup=InlineKeyboardMarkup(rows))
     return CATEGORY
 async def got_category(update, ctx):
@@ -592,7 +597,7 @@ async def wallet_amount(update, ctx):
         ctx.user_data["wallet"]["category"] = "👧 مصروف"
         await update.message.reply_text("📝 ملاحظة؟ اكتبها، أو ابعت «-» لتخطيها")
         return W_NOTE
-    rows = [[InlineKeyboardButton(c, callback_data=f"wcat:{c}")] for c in WALLET_CATS]
+    rows = cat_rows(WALLET_CATS, "wcat")
     await update.message.reply_text("على شو صرفت؟", reply_markup=InlineKeyboardMarkup(rows))
     return W_CAT
 async def wallet_cat(update, ctx):
@@ -764,7 +769,7 @@ async def recurring_cur(update, ctx):
     cats = EXPENSE_CATS if ctx.user_data["rec"]["kind"] == "expense" else INCOME_CATS
     if ctx.user_data["rec"]["kind"] == "expense":
         cats = cats + [f"👧 مصروف {DAUGHTER_NAME}"]
-    rows = [[InlineKeyboardButton(c, callback_data=f"rcat:{c}")] for c in cats]
+    rows = cat_rows(cats, "rcat")
     await edit_cb(q, "شو التصنيف؟", reply_markup=InlineKeyboardMarkup(rows))
     return R_CAT
 async def recurring_cat(update, ctx):
@@ -824,12 +829,12 @@ def goal_line(g):
     pct = min(100, g["saved"] / g["target"] * 100) if g["target"] else 0
     bar = "█" * int(pct // 10) + "░" * (10 - int(pct // 10))
     left = max(0, g["target"] - g["saved"])
-    return (f"🐷 {g['name']}: {fmt_syp(g['saved'])} من {fmt_syp(g['target'])} ({pct:.0f}%) {bar}"
+    return (f"🪙 {g['name']}: {fmt_syp(g['saved'])} من {fmt_syp(g['target'])} ({pct:.0f}%) {bar}"
             + (f"\n   باقي {fmt_syp(left)}" if left else "\n   🎉 وصلنا للهدف!"))
 async def goals_menu(update, ctx):
     if not await guard(update): return
     goals = db.goals_list()
-    lines = ["🐷 أهداف الادخار", ""]
+    lines = ["🪙 أهداف الادخار", ""]
     kb = [[InlineKeyboardButton("➕ هدف جديد", callback_data="gadd:0")]]
     if goals:
         for i, g in enumerate(goals, 1):
@@ -856,7 +861,7 @@ async def goals_cb(update, ctx):
         await edit_cb(q, f"💰 قديش بدك تحط بحصالة «{g['name']}»؟ (بالليرة الجديدة)")
         return G_AMOUNT
     ctx.user_data["goal"] = {}
-    await edit_cb(q, "🐷 شو اسم الهدف؟ (مثال: رحلة الصيف / لابتوب / طوارئ)")
+    await edit_cb(q, "🪙 شو اسم الهدف؟ (مثال: رحلة الصيف / لابتوب / طوارئ)")
     return G_NAME
 async def goal_name(update, ctx):
     ctx.user_data["goal"]["name"] = update.message.text.strip()
@@ -883,14 +888,14 @@ async def goal_amount(update, ctx):
     if not g:
         await update.message.reply_text("هالهدف ما عاد موجود 🤷", reply_markup=MENU)
         return ConversationHandler.END
-    db.add("expense", amount, "SYP", "🐷 ادخار", g["name"], person(update), update.effective_user.id)
+    db.add("expense", amount, "SYP", "🪙 ادخار", g["name"], person(update), update.effective_user.id)
     done = g["saved"] >= g["target"]
     await update.message.reply_text(
         f"💰 انحط {fmt_syp(amount)} بحصالة «{g['name']}»\n{goal_line(g)}" + ("\n🎉🎉 مبروك، كمل الهدف!" if done else ""),
         reply_markup=MENU)
     for uid in ALLOWED:
         if uid != update.effective_user.id:
-            try: await ctx.bot.send_message(uid, f"🐷 {person(update)} حط {fmt_syp(amount)} بحصالة «{g['name']}» — صارت {fmt_syp(g['saved'])} من {fmt_syp(g['target'])}")
+            try: await ctx.bot.send_message(uid, f"🪙 {person(update)} حط {fmt_syp(amount)} بحصالة «{g['name']}» — صارت {fmt_syp(g['saved'])} من {fmt_syp(g['target'])}")
             except Exception: pass
     return ConversationHandler.END
 
@@ -1114,7 +1119,7 @@ async def setup_commands(app):
         BotCommand("month", "🗓 تقرير الشهر"),
         BotCommand("wallet", f"👧 محفظة {DAUGHTER_NAME}"),
         BotCommand("recurring", "🔁 المتكررة"),
-        BotCommand("savings", "🐷 الادخار"),
+        BotCommand("savings", "🪙 الادخار"),
         BotCommand("list", "🧾 آخر الحركات (تعديل/حذف)"),
         BotCommand("rate", "💱 سعر الصرف"),
         BotCommand("budget", "🎯 الميزانية الشهرية"),
@@ -1247,7 +1252,7 @@ def main():
     app.add_handler(MessageHandler(filters.Regex(r"^👧 محفظة .+$"), wallet_menu))  # أي إملاء قديم للزر بيشتغل
     app.add_handler(MessageHandler(filters.Regex("^👛 رصيدي وحركاتي$"), wallet_list_cmd))
     app.add_handler(MessageHandler(filters.Regex("^🔁 المتكررة$"), recurring_menu))
-    app.add_handler(MessageHandler(filters.Regex("^🐷 الادخار$"), goals_menu))
+    app.add_handler(MessageHandler(filters.Regex("^(🪙|🐷) الادخار$"), goals_menu))
     app.add_handler(CallbackQueryHandler(batch_undo_cb, pattern="^bundo:"))
     app.add_handler(CallbackQueryHandler(voice_cb, pattern="^(vok|vno|vedit):"))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_handler))
