@@ -4,7 +4,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("family-finance-bot")
 from datetime import time
 from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, KeyboardButton,
-                    BotCommand, BotCommandScopeChat, WebAppInfo, MenuButtonCommands)
+                    BotCommand, BotCommandScopeChat, WebAppInfo, MenuButtonDefault)
 from telegram import InlineKeyboardButton as _IKB
 from telegram.error import BadRequest
 from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
@@ -92,13 +92,13 @@ def daughter_menu_of(update):
     return daughter_menu_for(u.id if u else 0)
 
 async def restore_commands_button(ctx, user_id):
-    """زر الأوامر ☰ يرجع لمحله: مدخل اللوحة صار زر Open الرئيسي
-    وزر القائمة الملوّن، فما في داعي ياخد محل الأوامر."""
+    """زر القائمة الافتراضي: كلمة «القائمة» بيضاء على الأزرق بلغة
+    جهاز كل واحد، ومدخل اللوحة صار زر Open الرئيسي وزر القائمة الملوّن."""
     if not user_id:
         return
     try:
         await ctx.bot.set_chat_menu_button(
-            chat_id=user_id, menu_button=MenuButtonCommands())
+            chat_id=user_id, menu_button=MenuButtonDefault())
     except Exception:
         log.exception("تعذّر إرجاع زر الأوامر للمستخدم %s", user_id)
 
