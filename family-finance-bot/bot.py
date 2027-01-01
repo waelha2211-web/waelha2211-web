@@ -69,18 +69,18 @@ MINIAPP_URL = os.getenv("MINIAPP_URL", "https://finance.kharbashat.cv").strip()
 
 def _miniapp_button(user_id, role, name, label):
     url = make_miniapp_url(MINIAPP_URL, user_id, role, name, MINIAPP_SECRET)
-    return KeyboardButton(label, style="primary", web_app=WebAppInfo(url=url))
+    return KeyboardButton(label, style="success", web_app=WebAppInfo(url=url))
 
 def menu_for(user_id, name=""):
     rows = [list(r) for r in MENU.keyboard]
     if MINIAPP_SECRET and user_id:
-        rows.append([_miniapp_button(user_id, "parent", name, "📊 لوحة العائلة")])
+        rows.append([_miniapp_button(user_id, "parent", name, "🌙 لوحة مصاريفنا")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 def daughter_menu_for(user_id):
     rows = [list(r) for r in DAUGHTER_MENU.keyboard]
     if MINIAPP_SECRET and user_id:
-        rows.append([_miniapp_button(user_id, "daughter", DAUGHTER_NAME, "👛 لوحة محفظتي")])
+        rows.append([_miniapp_button(user_id, "daughter", DAUGHTER_NAME, "🌙 لوحة محفظتي")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 def menu_of(update):
