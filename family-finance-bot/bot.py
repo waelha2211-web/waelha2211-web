@@ -1325,7 +1325,7 @@ def main():
     # منع التكرار قبل كل المعالجات (مجموعة -1 قبل مجموعة المحادثات 0).
     app.add_handler(TypeHandler(Update, dedup_guard), group=-1)
     conv = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex("^‏?(➕ دخل|دخل ➕|دخل \+)$"), lambda u, c: begin_add(u, c, "income")),
+        entry_points=[MessageHandler(filters.Regex(r"^‏?(➕ دخل|دخل ➕|دخل \+)$"), lambda u, c: begin_add(u, c, "income")),
                       MessageHandler(filters.Regex("^‏?(➖ مصروف|مصروف ➖|مصروف −)$"), lambda u, c: begin_add(u, c, "expense"))],
         states={AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_amount)],
                 CURRENCY: [CallbackQueryHandler(got_currency, pattern="^cur:")],
