@@ -4,7 +4,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("family-finance-bot")
 from datetime import time
 from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, KeyboardButton,
-                    BotCommand, BotCommandScopeChat, WebAppInfo, MenuButtonWebApp)
+                    BotCommand, BotCommandScopeChat, WebAppInfo, MenuButtonCommands)
 from telegram import InlineKeyboardButton as _IKB
 from telegram.error import BadRequest
 from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
@@ -52,15 +52,15 @@ WALLET_CATS = ["🍞 أكل وشرب", "🚌 مواصلات", "📚 قرطاسي
 def _kb(text, style=None):
     return KeyboardButton(text, style=style)
 MENU = ReplyKeyboardMarkup(
-    [[_kb("‫➕ دخل‬", "success"), _kb("‫➖ مصروف‬", "danger")],
-     [_kb("‫📊 تقرير اليوم‬", "primary"), _kb("‫📅 تقرير الأسبوع‬", "primary"), _kb("‫🗓 تقرير الشهر‬", "primary")],
-     [_kb("‫💱 سعر الصرف‬", "primary"), _kb("‫🎯 الميزانية‬", "primary"), _kb("‫↩️ تراجع‬", "danger")],
-     [_kb("‫🧾 الحركات‬", "primary"), _kb("‫📤 تصدير Excel‬", "success"), _kb("‫❓ مساعدة‬", "primary")],
-     [_kb(f"‫👧 محفظة {DAUGHTER_NAME}‬", "success"), _kb("‫🔁 المتكررة‬", "primary"), _kb("‫🪙 الادخار‬", "success")]],
+    [[_kb("➕ دخل", "success"), _kb("➖ مصروف", "danger")],
+     [_kb("📊 تقرير اليوم", "primary"), _kb("📅 تقرير الأسبوع", "primary"), _kb("🗓 تقرير الشهر", "primary")],
+     [_kb("💱 سعر الصرف", "primary"), _kb("🎯 الميزانية", "primary"), _kb("↩️ تراجع", "danger")],
+     [_kb("🧾 الحركات", "primary"), _kb("📤 تصدير Excel", "success"), _kb("❓ مساعدة", "primary")],
+     [_kb(f"👧 محفظة {DAUGHTER_NAME}", "success"), _kb("🔁 المتكررة", "primary"), _kb("🪙 الادخار", "success")]],
     resize_keyboard=True)
 DAUGHTER_MENU = ReplyKeyboardMarkup(
-    [[_kb("‫💸 صرفت‬", "primary"), _kb("‫👛 رصيدي وحركاتي‬", "success")],
-     [_kb("‫↩️ تراجع‬", "danger"), _kb("‫❓ مساعدة‬", "primary")]], resize_keyboard=True)
+    [[_kb("💸 صرفت", "primary"), _kb("👛 رصيدي وحركاتي", "success")],
+     [_kb("↩️ تراجع", "danger"), _kb("❓ مساعدة", "primary")]], resize_keyboard=True)
 # لوحة العائلة (Mini App): تظهر بس إذا MINIAPP_SECRET مضبوط،
 # والرابط موقّع بسر مشترك مع Cloudflare Worker، صالح 30 يوماً
 # ويتجدد مع كل قائمة. بدون السر البوت بيشتغل متل قبل تماماً.
@@ -74,13 +74,13 @@ def _miniapp_button(user_id, role, name, label):
 def menu_for(user_id, name=""):
     rows = [list(r) for r in MENU.keyboard]
     if MINIAPP_SECRET and user_id:
-        rows.append([_miniapp_button(user_id, "parent", name, "‫🌙 لوحة مصاريفنا‬")])
+        rows.append([_miniapp_button(user_id, "parent", name, "🌙 لوحة مصاريفنا")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 def daughter_menu_for(user_id):
     rows = [list(r) for r in DAUGHTER_MENU.keyboard]
     if MINIAPP_SECRET and user_id:
-        rows.append([_miniapp_button(user_id, "daughter", DAUGHTER_NAME, "‫🌙 لوحة محفظتي‬")])
+        rows.append([_miniapp_button(user_id, "daughter", DAUGHTER_NAME, "🌙 لوحة محفظتي")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 def menu_of(update):
@@ -92,17 +92,15 @@ def daughter_menu_of(update):
     return daughter_menu_for(u.id if u else 0)
 
 async def restore_commands_button(ctx, user_id, role="parent", name=""):
-    """زر القائمة الأزرق بكلمة «القائمة» بيضاء عليه، يفتح اللوحة
-    برابط موقّع؛ قائمة الأوامر بتظهر بكتابة / بالمحادثة."""
-    if not user_id or not MINIAPP_SECRET:
+    """زر الأوامر ☰ الأزرق يفتح قائمة الأوامر، ومدخل اللوحة
+    زر Open الرئيسي وزر القائمة الملوّن."""
+    if not user_id:
         return
     try:
-        url = make_miniapp_url(MINIAPP_URL, user_id, role, name, MINIAPP_SECRET)
         await ctx.bot.set_chat_menu_button(
-            chat_id=user_id,
-            menu_button=MenuButtonWebApp(text="القائمة", web_app=WebAppInfo(url=url)))
+            chat_id=user_id, menu_button=MenuButtonCommands())
     except Exception:
-        log.exception("تعذّر ضبط زر القائمة للمستخدم %s", user_id)
+        log.exception("تعذّر إرجاع زر الأوامر للمستخدم %s", user_id)
 
 def miniapp_auth_response(body, shared_secret):
     """جسر التطبيق الرئيسي: initData موقّعة من تيليغرام بتدخل،
@@ -996,7 +994,7 @@ def _transcribe_groq(data: bytes) -> str:
         raise RuntimeError(f"groq_http_{e.code}: {detail}") from e
 
 def _transcribe_cloudflare(data: bytes) -> str:
-    """تفريغ عبر Cloudflare Workers AI ‏(@cf/openai/whisper-large-v3-turbo).
+    """تفريغ عبر Cloudflare Workers AI (@cf/openai/whisper-large-v3-turbo).
     يحتاج CLOUDFLARE_ACCOUNT_ID وCLOUDFLARE_API_TOKEN بمتغيرات Render."""
     import base64, json, urllib.request
     account_id = os.getenv("CLOUDFLARE_ACCOUNT_ID", "").strip()
@@ -1182,29 +1180,29 @@ async def catch_up_reports(ctx):
 async def setup_commands(app):
     """قائمة الأوامر اللي بتطلع عند كتابة / بالمحادثة."""
     await app.bot.set_my_commands([
-        BotCommand("start", "‫🏠 القائمة الرئيسية‬"),
-        BotCommand("today", "‫📊 تقرير اليوم‬"),
-        BotCommand("week", "‫📅 تقرير الأسبوع‬"),
-        BotCommand("month", "‫🗓 تقرير الشهر‬"),
-        BotCommand("wallet", f"‫👧 محفظة {DAUGHTER_NAME}‬"),
-        BotCommand("recurring", "‫🔁 المتكررة‬"),
-        BotCommand("savings", "‫🪙 الادخار‬"),
-        BotCommand("list", "‫🧾 آخر الحركات (تعديل/حذف)‬"),
-        BotCommand("rate", "‫💱 سعر الصرف‬"),
-        BotCommand("budget", "‫🎯 الميزانية الشهرية‬"),
-        BotCommand("export", "‫📤 تصدير Excel‬"),
-        BotCommand("undo", "‫↩️ تراجع عن آخر حركة‬"),
-        BotCommand("cancel", "‫❌ إلغاء الخطوة الحالية‬"),
-        BotCommand("help", "‫❓ مساعدة‬"),
-        BotCommand("myid", "‫🆔 رقم حسابي‬"),
+        BotCommand("start", "🏠 القائمة الرئيسية"),
+        BotCommand("today", "📊 تقرير اليوم"),
+        BotCommand("week", "📅 تقرير الأسبوع"),
+        BotCommand("month", "🗓 تقرير الشهر"),
+        BotCommand("wallet", f"👧 محفظة {DAUGHTER_NAME}"),
+        BotCommand("recurring", "🔁 المتكررة"),
+        BotCommand("savings", "🪙 الادخار"),
+        BotCommand("list", "🧾 آخر الحركات (تعديل/حذف)"),
+        BotCommand("rate", "💱 سعر الصرف"),
+        BotCommand("budget", "🎯 الميزانية الشهرية"),
+        BotCommand("export", "📤 تصدير Excel"),
+        BotCommand("undo", "↩️ تراجع عن آخر حركة"),
+        BotCommand("cancel", "❌ إلغاء الخطوة الحالية"),
+        BotCommand("help", "❓ مساعدة"),
+        BotCommand("myid", "🆔 رقم حسابي"),
     ])
     if DAUGHTER_ID:
         try:
             await app.bot.set_my_commands([
-                BotCommand("start", "‫👛 محفظتي ورصيدي‬"),
-                BotCommand("wallet", "‫👛 رصيدي وحركاتي‬"),
-                BotCommand("cancel", "‫❌ إلغاء الخطوة الحالية‬"),
-                BotCommand("help", "‫❓ مساعدة‬"),
+                BotCommand("start", "👛 محفظتي ورصيدي"),
+                BotCommand("wallet", "👛 رصيدي وحركاتي"),
+                BotCommand("cancel", "❌ إلغاء الخطوة الحالية"),
+                BotCommand("help", "❓ مساعدة"),
             ], scope=BotCommandScopeChat(DAUGHTER_ID))
         except Exception:
             pass
@@ -1327,8 +1325,8 @@ def main():
     # منع التكرار قبل كل المعالجات (مجموعة -1 قبل مجموعة المحادثات 0).
     app.add_handler(TypeHandler(Update, dedup_guard), group=-1)
     conv = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex(r"^‏?(➕ دخل|دخل ➕|دخل \+)\u202c?$"), lambda u, c: begin_add(u, c, "income")),
-                      MessageHandler(filters.Regex("^\u202b?‏?(➖ مصروف|مصروف ➖|مصروف −)\u202c?$"), lambda u, c: begin_add(u, c, "expense"))],
+        entry_points=[MessageHandler(filters.Regex(r"^?(➕ دخل|دخل ➕|دخل \+)$"), lambda u, c: begin_add(u, c, "income")),
+                      MessageHandler(filters.Regex("^\u202b??(➖ مصروف|مصروف ➖|مصروف −)$"), lambda u, c: begin_add(u, c, "expense"))],
         states={AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_amount)],
                 CURRENCY: [CallbackQueryHandler(got_currency, pattern="^cur:")],
                 CATEGORY: [CallbackQueryHandler(got_category, pattern="^cat:")],
@@ -1336,11 +1334,11 @@ def main():
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start_reset)])
     wconv = ConversationHandler(
         entry_points=[CallbackQueryHandler(wallet_cb, pattern="^(wtop|wspend|wlist):"),
-                      MessageHandler(filters.Regex("^\u202b?‏?(💸 صرفت|صرفت 💸|صرفت)\u202c?$"), daughter_spend_begin)],
-        states={W_AMOUNT: [MessageHandler(filters.Regex("^\u202b?‏?(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|💸 صرفت|صرفت 💸|↩️ تراجع|تراجع ↩️|❓ مساعدة|مساعدة ❓|تراجع|مساعدة|رصيدي وحركاتي)\u202c?$"), wallet_escape),
+                      MessageHandler(filters.Regex("^\u202b??(💸 صرفت|صرفت 💸|صرفت)$"), daughter_spend_begin)],
+        states={W_AMOUNT: [MessageHandler(filters.Regex("^\u202b??(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|💸 صرفت|صرفت 💸|↩️ تراجع|تراجع ↩️|❓ مساعدة|مساعدة ❓|تراجع|مساعدة|رصيدي وحركاتي)$"), wallet_escape),
                            MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_amount)],
                 W_CAT: [CallbackQueryHandler(wallet_cat, pattern="^wcat:")],
-                W_NOTE: [MessageHandler(filters.Regex("^\u202b?‏?(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|رصيدي وحركاتي|💸 صرفت|صرفت 💸|صرفت|↩️ تراجع|تراجع ↩️|تراجع|❓ مساعدة|مساعدة ❓|مساعدة)\u202c?$"), wallet_escape),
+                W_NOTE: [MessageHandler(filters.Regex("^\u202b??(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|رصيدي وحركاتي|💸 صرفت|صرفت 💸|صرفت|↩️ تراجع|تراجع ↩️|تراجع|❓ مساعدة|مساعدة ❓|مساعدة)$"), wallet_escape),
                          MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_note)]},
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start_reset)])
     app.add_handler(wconv)
@@ -1384,19 +1382,19 @@ def main():
     app.add_handler(CommandHandler("wallet", lambda u, c: wallet_list_cmd(u, c) if is_daughter(u) else wallet_menu(u, c)))
     app.add_handler(CommandHandler("recurring", recurring_menu))
     app.add_handler(CommandHandler("savings", goals_menu))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(📊 تقرير اليوم|تقرير اليوم 📊|تقرير اليوم)\u202c?$"), lambda u, c: report_cmd(u, c, "day")))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(📅 تقرير الأسبوع|تقرير الأسبوع 📅|تقرير الأسبوع)\u202c?$"), lambda u, c: report_cmd(u, c, "week")))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(🗓 تقرير الشهر|تقرير الشهر 🗓|تقرير الشهر)\u202c?$"), lambda u, c: report_cmd(u, c, "month")))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(💱 سعر الصرف|سعر الصرف 💱|سعر الصرف)\u202c?$"), rate_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(🎯 الميزانية|الميزانية 🎯|الميزانية)\u202c?$"), budget_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(↩️ تراجع|تراجع ↩️|تراجع)\u202c?$"), lambda u, c: daughter_undo(u, c) if is_daughter(u) else undo_cmd(u, c)))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(🧾 الحركات|الحركات 🧾|الحركات)\u202c?$"), list_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(📤 تصدير Excel|تصدير Excel 📤|تصدير Excel)\u202c?$"), export_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(❓ مساعدة|مساعدة ❓|مساعدة)\u202c?$"), help_cmd))
-    app.add_handler(MessageHandler(filters.Regex(r"^\u202b?‏?(👧 محفظة .+|محفظة .+ 👧|محفظة .+)\u202c?$"), wallet_menu))  # أي إملاء قديم للزر بيشتغل
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|رصيدي وحركاتي)\u202c?$"), wallet_list_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?(🔁 المتكررة|المتكررة 🔁|المتكررة)\u202c?$"), recurring_menu))
-    app.add_handler(MessageHandler(filters.Regex("^\u202b?‏?((🪙|🐷) الادخار|الادخار (🪙|🐷)|الادخار)\u202c?$"), goals_menu))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(📊 تقرير اليوم|تقرير اليوم 📊|تقرير اليوم)$"), lambda u, c: report_cmd(u, c, "day")))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(📅 تقرير الأسبوع|تقرير الأسبوع 📅|تقرير الأسبوع)$"), lambda u, c: report_cmd(u, c, "week")))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(🗓 تقرير الشهر|تقرير الشهر 🗓|تقرير الشهر)$"), lambda u, c: report_cmd(u, c, "month")))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(💱 سعر الصرف|سعر الصرف 💱|سعر الصرف)$"), rate_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(🎯 الميزانية|الميزانية 🎯|الميزانية)$"), budget_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(↩️ تراجع|تراجع ↩️|تراجع)$"), lambda u, c: daughter_undo(u, c) if is_daughter(u) else undo_cmd(u, c)))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(🧾 الحركات|الحركات 🧾|الحركات)$"), list_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(📤 تصدير Excel|تصدير Excel 📤|تصدير Excel)$"), export_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(❓ مساعدة|مساعدة ❓|مساعدة)$"), help_cmd))
+    app.add_handler(MessageHandler(filters.Regex(r"^\u202b??(👧 محفظة .+|محفظة .+ 👧|محفظة .+)$"), wallet_menu))  # أي إملاء قديم للزر بيشتغل
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|رصيدي وحركاتي)$"), wallet_list_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??(🔁 المتكررة|المتكررة 🔁|المتكررة)$"), recurring_menu))
+    app.add_handler(MessageHandler(filters.Regex("^\u202b??((🪙|🐷) الادخار|الادخار (🪙|🐷)|الادخار)$"), goals_menu))
     app.add_handler(CallbackQueryHandler(batch_undo_cb, pattern="^bundo:"))
     app.add_handler(CallbackQueryHandler(voice_cb, pattern="^(vok|vno|vedit):"))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_handler))
