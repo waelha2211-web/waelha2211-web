@@ -4,7 +4,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("family-finance-bot")
 from datetime import time
 from telegram import (Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, KeyboardButton,
-                    BotCommand, BotCommandScopeChat, WebAppInfo)
+                    BotCommand, BotCommandScopeChat, WebAppInfo, MenuButtonWebApp)
 from telegram import InlineKeyboardButton as _IKB
 from telegram.error import BadRequest
 from telegram.ext import (Application, ApplicationHandlerStop, CommandHandler, MessageHandler,
@@ -68,7 +68,7 @@ MINIAPP_URL = os.getenv("MINIAPP_URL", "https://finance.kharbashat.cv").strip()
 
 def _miniapp_button(user_id, role, name, label):
     url = make_miniapp_url(MINIAPP_URL, user_id, role, name, MINIAPP_SECRET)
-    return KeyboardButton(label, web_app=WebAppInfo(url=url))
+    return KeyboardButton(label, style="primary", web_app=WebAppInfo(url=url))
 
 def menu_for(user_id, name=""):
     rows = [list(r) for r in MENU.keyboard]
@@ -89,6 +89,19 @@ def menu_of(update):
 def daughter_menu_of(update):
     u = update.effective_user
     return daughter_menu_for(u.id if u else 0)
+
+async def set_miniapp_menu_button(ctx, user_id, role, name, label):
+    """زر «Open» جنب خانة الكتابة وبقائمة المحادثات، لكل مستخدم
+    برابطه الموقّع الخاص. فشله ما بيوقف البوت ولا بيصمت القائمة."""
+    if not MINIAPP_SECRET or not user_id:
+        return
+    try:
+        url = make_miniapp_url(MINIAPP_URL, user_id, role, name, MINIAPP_SECRET)
+        await ctx.bot.set_chat_menu_button(
+            chat_id=user_id,
+            menu_button=MenuButtonWebApp(text=label, web_app=WebAppInfo(url=url)))
+    except Exception:
+        log.exception("تعذّر ضبط زر قائمة اللوحة للمستخدم %s", user_id)
 AMOUNT, CURRENCY, CATEGORY, NOTE = range(4)
 
 def allowed(update):
@@ -110,12 +123,16 @@ async def start(update, ctx):
     for k in ("voice_edit", "pending_voice"):
         ctx.user_data.pop(k, None)
     if is_daughter(update):
+        await set_miniapp_menu_button(ctx, update.effective_user.id,
+                                      "daughter", DAUGHTER_NAME, "محفظتي")
         await update.message.reply_text(
             f"أهلاً {DAUGHTER_NAME} 👋\nهي محفظة مصروفك 👛\n"
             f"رصيدك هلأ: {fmt_syp(db.wallet_balance())}\n"
             "لما تصرفي سجّلي من زر 💸 صرفت، وأنا بحسبلك كم باقي معك.", reply_markup=daughter_menu_of(update))
         return
     if not await guard(update): return
+    await set_miniapp_menu_button(ctx, update.effective_user.id,
+                                  "parent", person(update), "لوحة العائلة")
     await update.message.reply_text(
         f"أهلاً {person(update)} 👋\nأنا دفتر مصاريف العائلة 💰\n"
         "سجّل كل ليرة بتدخل وبتخرج، وأنا بحسب وببعت تقارير يومية وأسبوعية وشهرية.\n\n"
