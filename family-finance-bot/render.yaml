@@ -24,3 +24,7 @@ services:
         sync: false
       - key: CLOUDFLARE_API_TOKEN
         sync: false
+      - key: MINIAPP_SECRET
+        sync: false
+      - key: MINIAPP_URL
+        sync: false
