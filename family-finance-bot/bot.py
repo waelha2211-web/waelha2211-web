@@ -52,15 +52,15 @@ WALLET_CATS = ["🍞 أكل وشرب", "🚌 مواصلات", "📚 قرطاسي
 def _kb(text, style=None):
     return KeyboardButton(text, style=style)
 MENU = ReplyKeyboardMarkup(
-    [[_kb("‏➕ دخل", "success"), _kb("‏➖ مصروف", "danger")],
-     [_kb("‏📊 تقرير اليوم", "primary"), _kb("‏📅 تقرير الأسبوع", "primary"), _kb("‏🗓 تقرير الشهر", "primary")],
-     [_kb("‏💱 سعر الصرف", "primary"), _kb("‏🎯 الميزانية", "primary"), _kb("‏↩️ تراجع", "danger")],
-     [_kb("‏🧾 الحركات", "primary"), _kb("‏📤 تصدير Excel", "success"), _kb("‏❓ مساعدة", "primary")],
-     [_kb(f"‏👧 محفظة {DAUGHTER_NAME}", "success"), _kb("‏🔁 المتكررة", "primary"), _kb("‏🪙 الادخار", "success")]],
+    [[_kb("دخل +", "success"), _kb("مصروف −", "danger")],
+     [_kb("تقرير اليوم", "primary"), _kb("تقرير الأسبوع", "primary"), _kb("تقرير الشهر", "primary")],
+     [_kb("سعر الصرف", "primary"), _kb("الميزانية", "primary"), _kb("تراجع", "danger")],
+     [_kb("الحركات", "primary"), _kb("تصدير Excel", "success"), _kb("مساعدة", "primary")],
+     [_kb(f"محفظة {DAUGHTER_NAME}", "success"), _kb("المتكررة", "primary"), _kb("الادخار", "success")]],
     resize_keyboard=True)
 DAUGHTER_MENU = ReplyKeyboardMarkup(
-    [[_kb("‏💸 صرفت", "primary"), _kb("‏👛 رصيدي وحركاتي", "success")],
-     [_kb("‏↩️ تراجع", "danger"), _kb("‏❓ مساعدة", "primary")]], resize_keyboard=True)
+    [[_kb("صرفت", "primary"), _kb("رصيدي وحركاتي", "success")],
+     [_kb("تراجع", "danger"), _kb("مساعدة", "primary")]], resize_keyboard=True)
 # لوحة العائلة (Mini App): تظهر بس إذا MINIAPP_SECRET مضبوط،
 # والرابط موقّع بسر مشترك مع Cloudflare Worker، صالح 30 يوماً
 # ويتجدد مع كل قائمة. بدون السر البوت بيشتغل متل قبل تماماً.
@@ -74,13 +74,13 @@ def _miniapp_button(user_id, role, name, label):
 def menu_for(user_id, name=""):
     rows = [list(r) for r in MENU.keyboard]
     if MINIAPP_SECRET and user_id:
-        rows.append([_miniapp_button(user_id, "parent", name, "‏🌙 لوحة مصاريفنا")])
+        rows.append([_miniapp_button(user_id, "parent", name, "لوحة مصاريفنا")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 def daughter_menu_for(user_id):
     rows = [list(r) for r in DAUGHTER_MENU.keyboard]
     if MINIAPP_SECRET and user_id:
-        rows.append([_miniapp_button(user_id, "daughter", DAUGHTER_NAME, "‏🌙 لوحة محفظتي")])
+        rows.append([_miniapp_button(user_id, "daughter", DAUGHTER_NAME, "لوحة محفظتي")])
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
 def menu_of(update):
@@ -1180,29 +1180,29 @@ async def catch_up_reports(ctx):
 async def setup_commands(app):
     """قائمة الأوامر اللي بتطلع عند كتابة / بالمحادثة."""
     await app.bot.set_my_commands([
-        BotCommand("start", "‏🏠 القائمة الرئيسية"),
-        BotCommand("today", "‏📊 تقرير اليوم"),
-        BotCommand("week", "‏📅 تقرير الأسبوع"),
-        BotCommand("month", "‏🗓 تقرير الشهر"),
-        BotCommand("wallet", f"‏👧 محفظة {DAUGHTER_NAME}"),
-        BotCommand("recurring", "‏🔁 المتكررة"),
-        BotCommand("savings", "‏🪙 الادخار"),
-        BotCommand("list", "‏🧾 آخر الحركات (تعديل/حذف)"),
-        BotCommand("rate", "‏💱 سعر الصرف"),
-        BotCommand("budget", "‏🎯 الميزانية الشهرية"),
-        BotCommand("export", "‏📤 تصدير Excel"),
-        BotCommand("undo", "‏↩️ تراجع عن آخر حركة"),
-        BotCommand("cancel", "‏❌ إلغاء الخطوة الحالية"),
-        BotCommand("help", "‏❓ مساعدة"),
-        BotCommand("myid", "‏🆔 رقم حسابي"),
+        BotCommand("start", "القائمة الرئيسية"),
+        BotCommand("today", "تقرير اليوم"),
+        BotCommand("week", "تقرير الأسبوع"),
+        BotCommand("month", "تقرير الشهر"),
+        BotCommand("wallet", f"محفظة {DAUGHTER_NAME}"),
+        BotCommand("recurring", "المتكررة"),
+        BotCommand("savings", "الادخار"),
+        BotCommand("list", "آخر الحركات (تعديل/حذف)"),
+        BotCommand("rate", "سعر الصرف"),
+        BotCommand("budget", "الميزانية الشهرية"),
+        BotCommand("export", "تصدير Excel"),
+        BotCommand("undo", "تراجع عن آخر حركة"),
+        BotCommand("cancel", "إلغاء الخطوة الحالية"),
+        BotCommand("help", "مساعدة"),
+        BotCommand("myid", "رقم حسابي"),
     ])
     if DAUGHTER_ID:
         try:
             await app.bot.set_my_commands([
-                BotCommand("start", "‏👛 محفظتي ورصيدي"),
-                BotCommand("wallet", "‏👛 رصيدي وحركاتي"),
-                BotCommand("cancel", "‏❌ إلغاء الخطوة الحالية"),
-                BotCommand("help", "‏❓ مساعدة"),
+                BotCommand("start", "محفظتي ورصيدي"),
+                BotCommand("wallet", "رصيدي وحركاتي"),
+                BotCommand("cancel", "إلغاء الخطوة الحالية"),
+                BotCommand("help", "مساعدة"),
             ], scope=BotCommandScopeChat(DAUGHTER_ID))
         except Exception:
             pass
@@ -1325,8 +1325,8 @@ def main():
     # منع التكرار قبل كل المعالجات (مجموعة -1 قبل مجموعة المحادثات 0).
     app.add_handler(TypeHandler(Update, dedup_guard), group=-1)
     conv = ConversationHandler(
-        entry_points=[MessageHandler(filters.Regex("^‏?(➕ دخل|دخل ➕)$"), lambda u, c: begin_add(u, c, "income")),
-                      MessageHandler(filters.Regex("^‏?(➖ مصروف|مصروف ➖)$"), lambda u, c: begin_add(u, c, "expense"))],
+        entry_points=[MessageHandler(filters.Regex("^‏?(➕ دخل|دخل ➕|دخل \+)$"), lambda u, c: begin_add(u, c, "income")),
+                      MessageHandler(filters.Regex("^‏?(➖ مصروف|مصروف ➖|مصروف −)$"), lambda u, c: begin_add(u, c, "expense"))],
         states={AMOUNT: [MessageHandler(filters.TEXT & ~filters.COMMAND, got_amount)],
                 CURRENCY: [CallbackQueryHandler(got_currency, pattern="^cur:")],
                 CATEGORY: [CallbackQueryHandler(got_category, pattern="^cat:")],
@@ -1334,11 +1334,11 @@ def main():
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start_reset)])
     wconv = ConversationHandler(
         entry_points=[CallbackQueryHandler(wallet_cb, pattern="^(wtop|wspend|wlist):"),
-                      MessageHandler(filters.Regex("^‏?(💸 صرفت|صرفت 💸)$"), daughter_spend_begin)],
-        states={W_AMOUNT: [MessageHandler(filters.Regex("^‏?(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|💸 صرفت|صرفت 💸|↩️ تراجع|تراجع ↩️|❓ مساعدة|مساعدة ❓)$"), wallet_escape),
+                      MessageHandler(filters.Regex("^‏?(💸 صرفت|صرفت 💸|صرفت)$"), daughter_spend_begin)],
+        states={W_AMOUNT: [MessageHandler(filters.Regex("^‏?(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|💸 صرفت|صرفت 💸|↩️ تراجع|تراجع ↩️|❓ مساعدة|مساعدة ❓|تراجع|مساعدة|رصيدي وحركاتي)$"), wallet_escape),
                            MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_amount)],
                 W_CAT: [CallbackQueryHandler(wallet_cat, pattern="^wcat:")],
-                W_NOTE: [MessageHandler(filters.Regex("^‏?(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|💸 صرفت|صرفت 💸|↩️ تراجع|تراجع ↩️|❓ مساعدة|مساعدة ❓)$"), wallet_escape),
+                W_NOTE: [MessageHandler(filters.Regex("^‏?(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|رصيدي وحركاتي|💸 صرفت|صرفت 💸|صرفت|↩️ تراجع|تراجع ↩️|تراجع|❓ مساعدة|مساعدة ❓|مساعدة)$"), wallet_escape),
                          MessageHandler(filters.TEXT & ~filters.COMMAND, wallet_note)]},
         fallbacks=[CommandHandler("cancel", cancel), CommandHandler("start", start_reset)])
     app.add_handler(wconv)
@@ -1382,19 +1382,19 @@ def main():
     app.add_handler(CommandHandler("wallet", lambda u, c: wallet_list_cmd(u, c) if is_daughter(u) else wallet_menu(u, c)))
     app.add_handler(CommandHandler("recurring", recurring_menu))
     app.add_handler(CommandHandler("savings", goals_menu))
-    app.add_handler(MessageHandler(filters.Regex("^‏?(📊 تقرير اليوم|تقرير اليوم 📊)$"), lambda u, c: report_cmd(u, c, "day")))
-    app.add_handler(MessageHandler(filters.Regex("^‏?(📅 تقرير الأسبوع|تقرير الأسبوع 📅)$"), lambda u, c: report_cmd(u, c, "week")))
-    app.add_handler(MessageHandler(filters.Regex("^‏?(🗓 تقرير الشهر|تقرير الشهر 🗓)$"), lambda u, c: report_cmd(u, c, "month")))
-    app.add_handler(MessageHandler(filters.Regex("^‏?(💱 سعر الصرف|سعر الصرف 💱)$"), rate_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^‏?(🎯 الميزانية|الميزانية 🎯)$"), budget_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^‏?(↩️ تراجع|تراجع ↩️)$"), lambda u, c: daughter_undo(u, c) if is_daughter(u) else undo_cmd(u, c)))
-    app.add_handler(MessageHandler(filters.Regex("^‏?(🧾 الحركات|الحركات 🧾)$"), list_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^‏?(📤 تصدير Excel|تصدير Excel 📤)$"), export_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^‏?(❓ مساعدة|مساعدة ❓)$"), help_cmd))
-    app.add_handler(MessageHandler(filters.Regex(r"^‏?(👧 محفظة .+|محفظة .+ 👧)$"), wallet_menu))  # أي إملاء قديم للزر بيشتغل
-    app.add_handler(MessageHandler(filters.Regex("^‏?(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛)$"), wallet_list_cmd))
-    app.add_handler(MessageHandler(filters.Regex("^‏?(🔁 المتكررة|المتكررة 🔁)$"), recurring_menu))
-    app.add_handler(MessageHandler(filters.Regex("^‏?((🪙|🐷) الادخار|الادخار (🪙|🐷))$"), goals_menu))
+    app.add_handler(MessageHandler(filters.Regex("^‏?(📊 تقرير اليوم|تقرير اليوم 📊|تقرير اليوم)$"), lambda u, c: report_cmd(u, c, "day")))
+    app.add_handler(MessageHandler(filters.Regex("^‏?(📅 تقرير الأسبوع|تقرير الأسبوع 📅|تقرير الأسبوع)$"), lambda u, c: report_cmd(u, c, "week")))
+    app.add_handler(MessageHandler(filters.Regex("^‏?(🗓 تقرير الشهر|تقرير الشهر 🗓|تقرير الشهر)$"), lambda u, c: report_cmd(u, c, "month")))
+    app.add_handler(MessageHandler(filters.Regex("^‏?(💱 سعر الصرف|سعر الصرف 💱|سعر الصرف)$"), rate_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^‏?(🎯 الميزانية|الميزانية 🎯|الميزانية)$"), budget_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^‏?(↩️ تراجع|تراجع ↩️|تراجع)$"), lambda u, c: daughter_undo(u, c) if is_daughter(u) else undo_cmd(u, c)))
+    app.add_handler(MessageHandler(filters.Regex("^‏?(🧾 الحركات|الحركات 🧾|الحركات)$"), list_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^‏?(📤 تصدير Excel|تصدير Excel 📤|تصدير Excel)$"), export_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^‏?(❓ مساعدة|مساعدة ❓|مساعدة)$"), help_cmd))
+    app.add_handler(MessageHandler(filters.Regex(r"^‏?(👧 محفظة .+|محفظة .+ 👧|محفظة .+)$"), wallet_menu))  # أي إملاء قديم للزر بيشتغل
+    app.add_handler(MessageHandler(filters.Regex("^‏?(👛 رصيدي وحركاتي|رصيدي وحركاتي 👛|رصيدي وحركاتي)$"), wallet_list_cmd))
+    app.add_handler(MessageHandler(filters.Regex("^‏?(🔁 المتكررة|المتكررة 🔁|المتكررة)$"), recurring_menu))
+    app.add_handler(MessageHandler(filters.Regex("^‏?((🪙|🐷) الادخار|الادخار (🪙|🐷)|الادخار)$"), goals_menu))
     app.add_handler(CallbackQueryHandler(batch_undo_cb, pattern="^bundo:"))
     app.add_handler(CallbackQueryHandler(voice_cb, pattern="^(vok|vno|vedit):"))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, voice_handler))
