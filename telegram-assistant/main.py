@@ -483,7 +483,7 @@ PROVIDER_HTTP_TIMEOUT = httpx.Timeout(30, connect=4)
 # one alone takes the strong slot. Without their keys both are skipped
 # entirely and nothing changes.
 STRONG_PROVIDER_NAMES = ("nvidia", "openrouter")
-DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,cohere,nvidia,openrouter"
+DEFAULT_PROVIDER_ORDER = "gemini,cloudflare,ifm,groq,cohere,nvidia,openrouter,adaption"
 RATE_LIMIT_ANSWER_TEXT = (
     "وصلنا مؤقتاً لحدّ الطلبات أو الحصة المجانية عند مزوّدي الذكاء الاصطناعي. "
     "جرّب تبعت رسالتك مرة تانية بعد شوي."
@@ -644,7 +644,9 @@ def configured_models(read, plural_key, singular_key, default):
     if models:
         return models
     single = read(singular_key)
-    return [single] if single else [default]
+    if single:
+        return [single]
+    return list(default) if isinstance(default, (list, tuple)) else [default]
 
 
 def build_provider_plan(environ=None):
@@ -689,6 +691,17 @@ def build_provider_plan(environ=None):
             configured_models(
                 read, "OPENROUTER_MODELS", "OPENROUTER_MODEL",
                 "nvidia/nemotron-3-ultra-550b-a55b:free",
+            ),
+        ),
+        # Adaption sits last on purpose: free-plan exports are public by
+        # default, so it only answers when every other provider failed, and
+        # it never receives the user's name, memory or chat history (see
+        # instruction_for/openai_messages/first_memory_provider).
+        "adaption": (
+            read("ADAPTION_API_KEY"), "https://api.prod.adaptionlabs.ai/api/v1",
+            configured_models(
+                read, "ADAPTION_MODELS", "ADAPTION_MODEL",
+                ["deepseek-v4.1-flash-1017", "glm-5.3-flash"],
             ),
         ),
     }
@@ -947,6 +960,10 @@ def instruction_for(provider_name, system_instruction):
     leaner one, built from the same lookups.
     """
     if isinstance(system_instruction, dict):
+        if provider_name == "adaption":
+            # Public-export provider: generic instruction only, never the
+            # variant carrying the user's name and saved memory.
+            return system_instruction.get("public", SYSTEM_PROMPT)
         return system_instruction["gemini" if provider_name == "gemini" else "compact"]
     return system_instruction
 
@@ -987,6 +1004,10 @@ def budgeted_messages(provider_name, messages):
 
 def openai_messages(provider, messages, system_instruction):
     history, prompt, _ = budgeted_messages(provider.name, messages)
+    if provider.name == "adaption":
+        # No chat history to a public-export provider; the current message
+        # alone is the request the user chose to send the bot.
+        history = []
     turns = [{"role": "system", "content": instruction_for(provider.name, system_instruction)}]
     if provider.name == "ifm":
         # IFM requires its own reasoning trace for assistant history. Send a new
@@ -1345,6 +1366,8 @@ def first_memory_provider(providers):
     """
     started = time.monotonic()
     for provider in memory_provider_candidates(providers):
+        if provider.name == "adaption":
+            continue  # Extraction prompts carry personal facts; never public.
         if provider.name == "gemini" and not MEMORY_MODEL.strip():
             continue
         if provider.cool_until > started:
@@ -2654,6 +2677,11 @@ def build_system_instructions(user_id, chat_id):
     return {
         "gemini": render_system_instruction(context),
         "compact": render_system_instruction(context, compact=True),
+        # For public-export providers: style only, no name or memory.
+        "public": render_system_instruction(
+            {"name": "", "memory_text": "", "style": context["style"], "items": []},
+            compact=True,
+        ),
     }
 
 

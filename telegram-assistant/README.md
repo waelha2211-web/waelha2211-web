@@ -88,7 +88,7 @@
 
 ## المزوّدون الاحتياطيون
 
-الترتيب الافتراضي: Gemini عبر مكتبة Google، ثم Cloudflare Workers AI، ثم IFM (Jais 3)، ثم Groq، ثم Cohere، ثم NVIDIA Nemotron، ثم OpenRouter (نفس نموذج Nemotron). الستة الآخرون يستخدمون واجهة متوافقة مع OpenAI. يتخطّى البوت أي مزوّد بلا اعتماداته اللازمة، ولا يتصل بـ Groq أو Cohere أو NVIDIA أو OpenRouter ما لم تضف مفتاحه. إذا حذفت مزوّداً من `PROVIDER_ORDER` فلن يُستخدم حتى لو كان مفتاحه موجوداً.
+الترتيب الافتراضي: Gemini عبر مكتبة Google، ثم Cloudflare Workers AI، ثم IFM (Jais 3)، ثم Groq، ثم Cohere، ثم NVIDIA Nemotron، ثم OpenRouter (نفس نموذج Nemotron)، ثم Adaption أخيراً. السبعة الآخرون يستخدمون واجهة متوافقة مع OpenAI. يتخطّى البوت أي مزوّد بلا اعتماداته اللازمة، ولا يتصل بـ Groq أو Cohere أو NVIDIA أو OpenRouter أو Adaption ما لم تضف مفتاحه. إذا حذفت مزوّداً من `PROVIDER_ORDER` فلن يُستخدم حتى لو كان مفتاحه موجوداً.
 
 Groq وCohere (اختياريان، احتياطي سريع وآخر): مفتاح Groq المجاني من https://console.groq.com/keys يوضع في `GROQ_API_KEY` في بيئة Render فقط (النموذج الافتراضي `openai/gpt-oss-120b` ويُغيَّر بـ`GROQ_MODEL`)، ومفتاح Cohere التجريبي من https://dashboard.cohere.com/api-keys يوضع في `COHERE_API_KEY` (النموذج الافتراضي `command-a-plus-05-2026` ويُغيَّر بـ`COHERE_MODEL`، عبر نقطة التوافق الرسمية مع OpenAI وتفكيره معطّل). حدّ Groq المجاني نحو 100 طلب و200 ألف توكن يومياً للنموذج الرئيسي، ومفتاح Cohere التجريبي نحو 1000 مكالمة شهرياً، لذلك يجلسان خلف المزوّدين اليوميين احتياطاً، ودون مفتاحيهما لا يتغير أي سلوك. لا ترسل أي مفتاح بالمحادثة أبداً.
 
@@ -139,8 +139,18 @@ NVIDIA Nemotron 3 Ultra المباشر (اختياري، مجاني لمن يس�
 # OPENROUTER_MODEL=nvidia/nemotron-3-ultra-550b-a55b:free
 # OPENROUTER_MODELS=nvidia/nemotron-3-ultra-550b-a55b:free
 
+# Adaption اختياري وأخير الترتيب: مفتاحه من إعدادات حسابك على adaptionlabs.ai
+# يوضع في ADAPTION_API_KEY في بيئة Render فقط، ولا يُرسل بالمحادثة أبداً.
+# النموذجان الافتراضيان deepseek-v4.1-flash-1017 ثم glm-5.3-flash، ويُغيَّران
+# بـADAPTION_MODEL أو قائمة ADAPTION_MODELS. حد الخطة المجانية 25 طلباً/دقيقة
+# و250 ألف توكن/دقيقة، وصادراتها علنية افتراضياً؛ لذلك لا يصله اسم المستخدم
+# ولا ذاكرته ولا سياق المحادثة ولا استخراج الذاكرة، وتصله الرسالة الحالية فقط.
+# ADAPTION_API_KEY=
+# ADAPTION_MODEL=deepseek-v4.1-flash-1017
+# ADAPTION_MODELS=deepseek-v4.1-flash-1017,glm-5.3-flash
+
 # الترتيب وأزمنة الانتظار بالثواني.
-# PROVIDER_ORDER=gemini,cloudflare,ifm,groq,cohere,nvidia,openrouter
+# PROVIDER_ORDER=gemini,cloudflare,ifm,groq,cohere,nvidia,openrouter,adaption
 # PROVIDER_COOLDOWN_SECONDS=60
 # FIRST_TEXT_TIMEOUT_SECONDS=20
 
